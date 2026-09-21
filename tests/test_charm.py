@@ -7,6 +7,7 @@ import os
 import unittest
 from unittest.mock import Mock, mock_open, patch
 
+import ops
 import yaml
 from charms.certificate_transfer_interface.v1.certificate_transfer import (
     ProviderApplicationData,
@@ -18,7 +19,6 @@ from charms.tempo_coordinator_k8s.v0.tracing import (
     TracingProviderAppData,
     TransportProtocolType,
 )
-from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus
 from ops.testing import Harness
 
 from charm import AgentConfException, JujuControllerCharm
@@ -109,7 +109,7 @@ class TestCharm(unittest.TestCase):
         self.addCleanup(harness.cleanup)
         harness.begin()
         harness.charm.on.start.emit()
-        self.assertIsInstance(harness.charm.unit.status, ActiveStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.ActiveStatus)
 
     def test_dashboard_relation_joined(self):
         harness = self.harness
@@ -201,7 +201,7 @@ class TestCharm(unittest.TestCase):
 
         with patch.object(harness.charm, "api_port", return_value=17070):
             harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, BlockedStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.BlockedStatus)
         self.assertIn("grafana dashboard error: invalid query", harness.charm.unit.status.message)
 
         harness.update_relation_data(
@@ -211,7 +211,7 @@ class TestCharm(unittest.TestCase):
         )
         with patch.object(harness.charm, "api_port", return_value=17070):
             harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, ActiveStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.ActiveStatus)
 
     @patch.dict(os.environ, {"JUJU_MACHINE_ID": "machine-0", "JUJU_UNIT_NAME": "controller/0"})
     @patch("ops.model.Model.get_binding")
@@ -653,7 +653,7 @@ class TestCharm(unittest.TestCase):
         mock_set_tracing_config.assert_not_called()
         with patch.object(harness.charm, "api_port", return_value=17070):
             harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, BlockedStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.BlockedStatus)
         self.assertEqual(
             harness.charm.unit.status.message,
             "charm tracing endpoint requires a CA cert, but none is available",
@@ -695,7 +695,7 @@ class TestCharm(unittest.TestCase):
         )
         with patch.object(harness.charm, "api_port", return_value=17070):
             harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, ActiveStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.ActiveStatus)
 
     @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf)
     @patch("controlsocket.ControlSocketClient.set_charm_tracing_config")
@@ -987,7 +987,7 @@ class TestCharm(unittest.TestCase):
         mock_set_workload_tracing_config.assert_not_called()
         with patch.object(harness.charm, "api_port", return_value=17070):
             harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, BlockedStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.BlockedStatus)
         self.assertEqual(
             harness.charm.unit.status.message,
             "invalid workload-tracing-sample-ratio: must be between 0 and 1",
@@ -1030,7 +1030,7 @@ class TestCharm(unittest.TestCase):
         )
         with patch.object(harness.charm, "api_port", return_value=17070):
             harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, ActiveStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.ActiveStatus)
 
     @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf)
     @patch("controlsocket.ControlSocketClient.set_workload_tracing_config")
@@ -1250,7 +1250,7 @@ class TestCharm(unittest.TestCase):
         mock_set_workload_tracing_config.assert_not_called()
         with patch.object(harness.charm, "api_port", return_value=17070):
             harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, BlockedStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.BlockedStatus)
         self.assertEqual(
             harness.charm.unit.status.message,
             "workload tracing endpoint requires a CA cert, but none is available",
@@ -1299,7 +1299,7 @@ class TestCharm(unittest.TestCase):
         )
         with patch.object(harness.charm, "api_port", return_value=17070):
             harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, ActiveStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.ActiveStatus)
 
     @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf)
     @patch("controlsocket.ControlSocketClient.set_charm_tracing_config")
@@ -1482,7 +1482,7 @@ class TestCharm(unittest.TestCase):
         )
         with patch.object(harness.charm, "api_port", return_value=17070):
             harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, BlockedStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.BlockedStatus)
         self.assertEqual(
             harness.charm.unit.status.message,
             "invalid workload-tracing-sample-ratio: must be between 0 and 1",
@@ -1650,10 +1650,10 @@ class TestCharm(unittest.TestCase):
         harness.add_network(address="192.168.1.17", endpoint="metrics-endpoint")
         harness.add_relation("metrics-endpoint", "prometheus-k8s")
         harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, BlockedStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.BlockedStatus)
         self.assertEqual(
             harness.charm.unit.status,
-            BlockedStatus(
+            ops.BlockedStatus(
                 "cannot read controller API port from agent configuration: "
                 "runtime.conf key 'api-addresses' missing"
             ),
@@ -1732,7 +1732,7 @@ class TestCharm(unittest.TestCase):
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), exp)
 
         harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, ActiveStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.ActiveStatus)
 
     @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf)
     @patch("configchangesocket.ConfigChangeSocketClient.get_controller_agent_id")
@@ -1753,7 +1753,7 @@ class TestCharm(unittest.TestCase):
         )
 
         harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, BlockedStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.BlockedStatus)
         mock_reload_config.assert_called_once()
 
     @patch("configchangesocket.ConfigChangeSocketClient.get_controller_agent_id")
@@ -1845,7 +1845,7 @@ class TestCharm(unittest.TestCase):
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), exp)
 
         harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, ActiveStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.ActiveStatus)
 
     @patch("controlsocket.ControlSocketClient.add_s3_config")
     def test_s3_relation_credentials_changed(self, mock_add_s3_config):
@@ -1879,7 +1879,7 @@ class TestCharm(unittest.TestCase):
         mock_add_s3_config.assert_called_once_with(expected_credentials)
         with patch.object(harness.charm, "api_port", return_value=17070):
             harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, MaintenanceStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.MaintenanceStatus)
 
     @patch("controlsocket.ControlSocketClient.add_s3_config")
     def test_s3_status_pending_clears_after_collect(self, mock_add_s3_config):
@@ -1911,11 +1911,11 @@ class TestCharm(unittest.TestCase):
 
         with patch.object(harness.charm, "api_port", return_value=17070):
             harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, MaintenanceStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.MaintenanceStatus)
 
         with patch.object(harness.charm, "api_port", return_value=17070):
             harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, ActiveStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.ActiveStatus)
 
     @patch("controlsocket.ControlSocketClient.add_s3_config")
     def test_s3_relation_credentials_changed_failure_succeeds_on_retry(self, mock_add):
@@ -2098,7 +2098,7 @@ class TestCharm(unittest.TestCase):
         })
         with patch.object(harness.charm, "api_port", return_value=17070):
             harness.evaluate_status()
-        self.assertIsInstance(harness.charm.unit.status, MaintenanceStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.MaintenanceStatus)
 
     def test_s3_relation_sets_bucket_on_join(self):
         harness = self.harness
@@ -2197,7 +2197,7 @@ class TestCharm(unittest.TestCase):
             "insecure_skip_verify": False,
             "org_id": "",
         })
-        self.assertIsInstance(harness.charm.unit.status, MaintenanceStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.MaintenanceStatus)
         self.assertIn("applying loki endpoint", harness.charm.unit.status.message)
 
     @patch("controlsocket.ControlSocketClient.set_loki_endpoint")
@@ -2300,7 +2300,7 @@ class TestCharm(unittest.TestCase):
         )
 
         mock_set_loki_endpoint.assert_not_called()
-        self.assertIsInstance(harness.charm.unit.status, BlockedStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.BlockedStatus)
         self.assertIn(
             "loki endpoint requires a CA cert, but none is available",
             harness.charm.unit.status.message,
@@ -2321,7 +2321,7 @@ class TestCharm(unittest.TestCase):
         )
 
         mock_set_loki_endpoint.assert_not_called()
-        self.assertIsInstance(harness.charm.unit.status, BlockedStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.BlockedStatus)
         self.assertIn(
             "loki endpoint requires a CA cert, but none is available",
             harness.charm.unit.status.message,
@@ -2360,7 +2360,7 @@ class TestCharm(unittest.TestCase):
             "insecure_skip_verify": False,
             "org_id": "",
         })
-        self.assertIsInstance(harness.charm.unit.status, MaintenanceStatus)
+        self.assertIsInstance(harness.charm.unit.status, ops.MaintenanceStatus)
         self.assertIn("applying loki endpoint", harness.charm.unit.status.message)
 
     @patch("controlsocket.ControlSocketClient.set_loki_endpoint")
