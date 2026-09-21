@@ -9,6 +9,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "codespell",
     "coverage",
     "pyright",
     "ruff",
@@ -47,3 +48,6 @@ pythonVersion = "3.10"
 reportUnnecessaryTypeIgnoreComment = "error"
 include = ["src", "tests"]
 extraPaths = ["lib"]
+
+[tool.codespell]
+skip = "build,lib,.venv,icon.svg,.tox,.git,.mypy_cache,.ruff_cache,.coverage"
