@@ -24,20 +24,6 @@ integration     Run integration tests
 
 Run `make all` before you push and create a PR.
 
-The `run_tests` script runs:
-- `ruff` lint and format checks
-- `pyright` for type checking
-
-`ruff` checks report errors but don't modify any files. To let `ruff` fix trivial errors
-automatically, activate the virtualenv and run:
-
-```console
-$ ruff check --preview --fix src/ tests/
-$ ruff format --preview src/ tests/
-```
-
-We run `ruff format` after `ruff check` to ensure that all automatic fixes are formatted correctly.
-
 ## Deploying
 
 Before you deploy your modified controller charm, you will need to pack it using Charmcraft:
