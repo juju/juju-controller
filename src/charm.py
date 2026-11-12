@@ -642,11 +642,11 @@ class JujuControllerCharm(CharmBase):
             raise AgentConfException("API address does not include port")
         return parsed_url.port
 
-    def ca_cert(self) -> str | None:
+    def ca_cert(self) -> str:
         """Return the controller's CA certificate."""
         ca_cert = self._controller_runtime_config("ca-cert")
         if not isinstance(ca_cert, str):
-            return None
+            raise AgentConfException("runtime.conf key 'ca-cert' missing or of the wrong type")
 
         return ca_cert
 

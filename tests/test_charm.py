@@ -41,6 +41,17 @@ api-addresses:
 ca-cert: fake
 """
 
+runtime_conf_ca_cert_missing = """
+api-addresses:
+- localhost:17070
+"""
+
+runtime_conf_ca_cert_invalid_type = """
+api-addresses:
+- localhost:17070
+ca-cert: 12345
+"""
+
 runtime_conf_ipv4 = """
 api-addresses:
 - "127.0.0.1:17070"
@@ -1647,6 +1658,29 @@ class TestCharm(unittest.TestCase):
                 "runtime.conf key 'api-addresses' missing"
             ),
         )
+
+    @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf_ca_cert_missing)
+    def test_ca_cert_missing_raises(self, _):
+        with self.assertRaisesRegex(AgentConfException, "'ca-cert' missing or of the wrong type"):
+            self.harness.charm.ca_cert()
+
+    @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf_ca_cert_invalid_type)
+    def test_ca_cert_invalid_type_raises(self, _):
+        with self.assertRaisesRegex(AgentConfException, "'ca-cert' missing or of the wrong type"):
+            self.harness.charm.ca_cert()
+
+    @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf)
+    def test_ca_cert_returns_value(self, _):
+        self.assertEqual(self.harness.charm.ca_cert(), "fake")
+
+    @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf_ca_cert_missing)
+    @patch("controlsocket.ControlSocketClient.add_metrics_user")
+    def test_ca_cert_missing_fails_metrics_relation_hook(self, *_):
+        harness = self.harness
+        harness.set_leader(True)
+
+        with self.assertRaisesRegex(AgentConfException, "'ca-cert' missing or of the wrong type"):
+            harness.add_relation("metrics-endpoint", "prometheus-k8s")
 
     @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf_ipv4)
     def test_apiaddresses_ipv4(self, _):
