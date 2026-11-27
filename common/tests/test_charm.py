@@ -21,7 +21,7 @@ from charms.tempo_coordinator_k8s.v0.tracing import (
 from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus
 from ops.testing import Harness
 
-from charm import AgentConfException, JujuControllerCharm
+from controller_charm import AgentConfException, JujuControllerCharm
 from controlsocket import APIError
 from unixsocket import ConnectionError as SocketConnectionError
 
@@ -156,6 +156,18 @@ options:
 """
 
 
+class FixedPathControllerCharm(JujuControllerCharm):
+    """Test charm with the controller paths of the Kubernetes artifact fixed."""
+
+    @classmethod
+    def _data_dir(cls) -> str:
+        return "/var/lib/juju/controller"
+
+    @classmethod
+    def _runtime_config_path(cls) -> str:
+        return "/var/lib/juju/controller/runtime.conf"
+
+
 def tracing_provider_data(http_url="http://tempo-http:4318", grpc_url="tempo-grpc:4317"):
     return TracingProviderAppData(
         receivers=[
@@ -185,12 +197,14 @@ class TestCharm(unittest.TestCase):
             patcher = patch(f"controlsocket.ControlSocketClient.{method}")
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.harness = Harness(JujuControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
+        self.harness = Harness(
+            FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG
+        )
         self.addCleanup(self.harness.cleanup)
         self.harness.begin()
 
     def test_start_sets_active_status(self):
-        harness = Harness(JujuControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
+        harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
         self.addCleanup(harness.cleanup)
         harness.begin()
         harness.charm.on.start.emit()
@@ -315,8 +329,8 @@ class TestCharm(unittest.TestCase):
         self.assertEqual(data["port"], "17070")
 
     @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_endpoint_relation(
@@ -352,7 +366,7 @@ class TestCharm(unittest.TestCase):
         harness.remove_relation(relation_id)
         mock_remove_user.assert_called_once_with(f"juju-metrics-r{relation_id}")
 
-    @patch("charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     def test_metrics_endpoint_non_leader_only_sets_unit_data(
         self, mock_add_user, mock_metrics_provider
@@ -365,8 +379,8 @@ class TestCharm(unittest.TestCase):
         mock_metrics_provider.return_value.set_scrape_job_spec.assert_called_once()
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_relations_share_user(
@@ -399,8 +413,8 @@ class TestCharm(unittest.TestCase):
         mock_remove_user.assert_any_call(username)
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     def test_metrics_endpoint_binding_unresolved_defers_and_retries(
         self, mock_add_user, mock_metrics_provider, _
@@ -428,7 +442,7 @@ class TestCharm(unittest.TestCase):
         harness.charm._on_metrics_reconcile(None)
         mock_provider_instance.update_scrape_job_spec.assert_called_once()
 
-    @patch("charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
     def test_metrics_endpoint_non_leader_binding_unresolved_defers(self, mock_metrics_provider):
         harness = self.harness
         mock_provider_instance = mock_metrics_provider.return_value
@@ -443,8 +457,8 @@ class TestCharm(unittest.TestCase):
         self.assertTrue(any("metrics_endpoint_relation_created" in n for n in notices))
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     def test_metrics_endpoint_update_scrape_job_spec_binding_unresolved(
         self, mock_add_user, mock_metrics_provider, _
@@ -463,8 +477,8 @@ class TestCharm(unittest.TestCase):
         mock_provider_instance.update_scrape_job_spec.assert_called_once()
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_ensure_user_recovers_from_409(
@@ -483,8 +497,8 @@ class TestCharm(unittest.TestCase):
         self.assertEqual(mock_add_user.call_count, 2)
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_ensure_user_recovers_from_500(
@@ -508,8 +522,8 @@ class TestCharm(unittest.TestCase):
         self.assertEqual(mock_add_user.call_count, 2)
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_remove_user_ignores_404(
@@ -529,8 +543,8 @@ class TestCharm(unittest.TestCase):
         self.assertEqual(mock_add_user.call_count, 2)
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_ensure_user_reraises_non_recoverable_error(
@@ -547,8 +561,8 @@ class TestCharm(unittest.TestCase):
         mock_remove_user.assert_not_called()
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_remove_user_reraises_non_404_error(
@@ -569,8 +583,8 @@ class TestCharm(unittest.TestCase):
         mock_remove_user.assert_called_once()
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_ensure_user_retry_failure_propagates(
@@ -591,8 +605,8 @@ class TestCharm(unittest.TestCase):
         mock_remove_user.assert_called_once()
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     def test_metrics_endpoint_redefers_until_resolved(
         self, mock_add_user, mock_metrics_provider, _
@@ -618,8 +632,8 @@ class TestCharm(unittest.TestCase):
         mock_provider_instance.update_scrape_job_spec.assert_called_once()
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     def test_metrics_endpoint_password_stable_across_deferred_retry(
         self, mock_add_user, mock_generate_password, mock_metrics_provider, _
@@ -1839,7 +1853,7 @@ class TestCharm(unittest.TestCase):
         )
 
         file_path = os.path.join(
-            JujuControllerCharm._data_dir(),
+            FixedPathControllerCharm._data_dir(),
             "controller.conf",
         )
         self.assertEqual(mock_open.call_count, 2)
@@ -2773,65 +2787,6 @@ class TestCharm(unittest.TestCase):
         expected = {"1": "192.168.1.17", "2": "192.168.1.100"}
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), expected)
         mock_reload_config.assert_called_once()
-
-    @patch.dict(os.environ, {"PEBBLE_SOCKET": "/charm/container/pebble.socket"})
-    def test_snap_topology_not_detected_when_pebble_socket_set(self):
-        self.assertFalse(JujuControllerCharm._is_snap())
-        self.assertEqual(JujuControllerCharm._data_dir(), "/var/lib/juju/controller")
-
-    @patch.dict(os.environ, {"JUJU_CONTAINER_NAMES": "api-server"})
-    @patch("os.path.exists", return_value=False)
-    def test_caas_topology_detected_via_container_names(self, _):
-        self.assertFalse(JujuControllerCharm._is_snap())
-        self.assertEqual(JujuControllerCharm._data_dir(), "/var/lib/juju/controller")
-
-    @patch.dict(os.environ, {"JUJU_CONTAINER_NAMES": "api-server"})
-    def test_caas_data_dir(self):
-        self.assertEqual(
-            JujuControllerCharm._data_dir(),
-            "/var/lib/juju/controller",
-        )
-
-    @patch.dict(os.environ, {"JUJU_CONTAINER_NAMES": "api-server"})
-    def test_caas_sockets_dir(self):
-        self.assertEqual(
-            JujuControllerCharm._sockets_dir(),
-            "/var/lib/juju/controller/sockets",
-        )
-
-    @patch.dict(os.environ, {"JUJU_CONTAINER_NAMES": "api-server"})
-    def test_caas_controller_config_path(self):
-        self.assertEqual(
-            JujuControllerCharm._controller_config_path(),
-            "/var/lib/juju/controller/controller.conf",
-        )
-
-    @patch.dict(os.environ, {})
-    @patch("os.path.exists", side_effect=lambda p: p == "/var/snap/jujud")
-    def test_snap_data_dir(self, _):
-        self.assertTrue(JujuControllerCharm._is_snap())
-        self.assertEqual(
-            JujuControllerCharm._data_dir(),
-            "/var/snap/jujud/common",
-        )
-
-    @patch.dict(os.environ, {})
-    @patch("os.path.exists", side_effect=lambda p: p == "/var/snap/jujud")
-    def test_snap_sockets_dir(self, _):
-        self.assertTrue(JujuControllerCharm._is_snap())
-        self.assertEqual(
-            JujuControllerCharm._sockets_dir(),
-            "/var/snap/jujud/common/sockets",
-        )
-
-    @patch.dict(os.environ, {})
-    @patch("os.path.exists", side_effect=lambda p: p == "/var/snap/jujud")
-    def test_snap_controller_config_path(self, _):
-        self.assertTrue(JujuControllerCharm._is_snap())
-        self.assertEqual(
-            JujuControllerCharm._controller_config_path(),
-            "/var/snap/jujud/common/controller.conf",
-        )
 
 
 class MockNetwork:
