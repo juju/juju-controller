@@ -63,11 +63,14 @@ ca-cert: fake
 # charmcraft.yaml: the packable descriptors are machines/charmcraft.yaml and
 # kubernetes/charmcraft.yaml. ops.testing.Harness looks for charm metadata
 # next to the charm module, so the schema the tests rely on is declared here
-# and must be kept in sync with the descriptors. The name stays
-# "juju-controller" because the tests address peer units as
-# "juju-controller/<n>" via harness.charm.app.name.
+# and must be kept in sync with the descriptors. The name matches the
+# packaged metadata: "controller" is the application name used by the charm
+# in both topologies, while the Charmhub package names (juju-controller,
+# juju-controller-k8s) are selected at upload time.
+APP_NAME = "controller"
+
 CHARM_META = """
-name: juju-controller
+name: controller
 provides:
   dashboard:
     interface: juju-dashboard
@@ -197,9 +200,7 @@ class TestCharm(unittest.TestCase):
             patcher = patch(f"controlsocket.ControlSocketClient.{method}")
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.harness = Harness(
-            FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG
-        )
+        self.harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
         self.addCleanup(self.harness.cleanup)
         self.harness.begin()
 
@@ -220,7 +221,7 @@ class TestCharm(unittest.TestCase):
         relation_id = harness.add_relation("dashboard", "juju-dashboard")
         harness.add_relation_unit(relation_id, "juju-dashboard/0")
 
-        data = harness.get_relation_data(relation_id, "juju-controller")
+        data = harness.get_relation_data(relation_id, APP_NAME)
         self.assertEqual(data["controller-url"], "wss://controller/api")
         self.assertEqual(data["is-juju"], "True")
         self.assertEqual(data.get("identity-provider-url"), None)
@@ -230,7 +231,7 @@ class TestCharm(unittest.TestCase):
         harness.set_leader(True)
         relation_id = harness.add_relation("grafana-dashboard", "grafana-k8s")
 
-        relation_data = harness.get_relation_data(relation_id, "juju-controller")
+        relation_data = harness.get_relation_data(relation_id, APP_NAME)
         templates = json.loads(relation_data["dashboards"])["templates"]
         dashboard = json.loads(LZMABase64.decompress(templates["file:juju_controller"]["content"]))
 
@@ -248,12 +249,12 @@ class TestCharm(unittest.TestCase):
         harness.set_leader(False)
         relation_id = harness.add_relation("grafana-dashboard", "grafana-k8s")
 
-        relation_data = harness.get_relation_data(relation_id, "juju-controller")
+        relation_data = harness.get_relation_data(relation_id, APP_NAME)
         self.assertNotIn("dashboards", relation_data)
 
         harness.set_leader(True)
 
-        relation_data = harness.get_relation_data(relation_id, "juju-controller")
+        relation_data = harness.get_relation_data(relation_id, APP_NAME)
         self.assertIn("dashboards", relation_data)
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
@@ -263,7 +264,7 @@ class TestCharm(unittest.TestCase):
         self.harness.add_network(address="192.168.1.17", endpoint="metrics-endpoint")
         relation_id = self.harness.add_relation("metrics-endpoint", "prometheus-k8s")
 
-        relation_data = self.harness.get_relation_data(relation_id, "juju-controller")
+        relation_data = self.harness.get_relation_data(relation_id, APP_NAME)
         rules = json.loads(relation_data["alert_rules"])
         names = {
             rule["alert"]
@@ -323,7 +324,7 @@ class TestCharm(unittest.TestCase):
         relation_id = harness.add_relation("website", "haproxy")
         harness.add_relation_unit(relation_id, "haproxy/0")
 
-        data = harness.get_relation_data(relation_id, "juju-controller/0")
+        data = harness.get_relation_data(relation_id, f"{APP_NAME}/0")
         self.assertEqual(data["hostname"], "192.168.1.17")
         self.assertEqual(data["private-address"], "192.168.1.17")
         self.assertEqual(data["port"], "17070")
@@ -396,7 +397,7 @@ class TestCharm(unittest.TestCase):
         # Prometheus applications intentionally share one controller user.
         username = f"juju-metrics-r{first_id}"
         self.assertEqual(
-            harness.get_relation_data(second_id, "juju-controller"),
+            harness.get_relation_data(second_id, APP_NAME),
             {"metrics-username": username, "metrics-password": "passwd"},
         )
         mock_add_user.assert_called_with(username, "passwd")
@@ -432,7 +433,7 @@ class TestCharm(unittest.TestCase):
         mock_add_user.assert_called_once_with(f"juju-metrics-r{relation_id}", "passwd")
         self.assertIn(
             f"juju-metrics-r{relation_id}",
-            harness.get_relation_data(relation_id, "juju-controller")["metrics-username"],
+            harness.get_relation_data(relation_id, APP_NAME)["metrics-username"],
         )
 
         notices = [n[0] for n in harness.framework._storage.notices("")]
@@ -651,7 +652,7 @@ class TestCharm(unittest.TestCase):
         relation_id = harness.add_relation("metrics-endpoint", "prometheus-k8s")
 
         self.assertEqual(
-            harness.get_relation_data(relation_id, "juju-controller")["metrics-password"],
+            harness.get_relation_data(relation_id, APP_NAME)["metrics-password"],
             "first-pass",
         )
 
@@ -660,7 +661,7 @@ class TestCharm(unittest.TestCase):
         harness.charm._on_metrics_reconcile(None)
 
         self.assertEqual(
-            harness.get_relation_data(relation_id, "juju-controller")["metrics-password"],
+            harness.get_relation_data(relation_id, APP_NAME)["metrics-password"],
             "first-pass",
         )
         for call in mock_add_user.call_args_list:
@@ -1787,10 +1788,10 @@ class TestCharm(unittest.TestCase):
         # Its bind address should end up in the application data bindings list.
         # Note that the agent ID does not correspond with the unit's ID
         relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
-        harness.add_relation_unit(relation_id, "juju-controller/1")
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
         self.harness.update_relation_data(
             relation_id,
-            "juju-controller/1",
+            f"{APP_NAME}/1",
             {
                 "db-bind-address": "192.168.1.100",
                 "agent-id": "9",
@@ -1799,11 +1800,11 @@ class TestCharm(unittest.TestCase):
 
         mock_reload_config.assert_called_once()
 
-        unit_data = harness.get_relation_data(relation_id, "juju-controller/0")
+        unit_data = harness.get_relation_data(relation_id, f"{APP_NAME}/0")
         self.assertEqual(unit_data["db-bind-address"], "192.168.1.17")
         self.assertEqual(unit_data["agent-id"], "0")
 
-        app_data = harness.get_relation_data(relation_id, "juju-controller")
+        app_data = harness.get_relation_data(relation_id, APP_NAME)
         exp = {"0": "192.168.1.17", "9": "192.168.1.100"}
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), exp)
 
@@ -1822,10 +1823,10 @@ class TestCharm(unittest.TestCase):
         mock_get_agent_id.return_value = "0"
 
         relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
-        harness.add_relation_unit(relation_id, "juju-controller/1")
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
 
         self.harness.update_relation_data(
-            relation_id, "juju-controller/1", {"db-bind-address": "192.168.1.100"}
+            relation_id, f"{APP_NAME}/1", {"db-bind-address": "192.168.1.100"}
         )
 
         harness.evaluate_status()
@@ -1846,8 +1847,8 @@ class TestCharm(unittest.TestCase):
         mock_get_agent_id.return_value = "0"
 
         relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
-        harness.add_relation_unit(relation_id, "juju-controller/1")
-        bound = {"juju-controller/0": "192.168.1.17", "juju-controller/1": "192.168.1.100"}
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
+        bound = {f"{APP_NAME}/0": "192.168.1.17", f"{APP_NAME}/1": "192.168.1.100"}
         self.harness.update_relation_data(
             relation_id, harness.charm.app.name, {"db-bind-addresses": json.dumps(bound)}
         )
@@ -1897,10 +1898,10 @@ class TestCharm(unittest.TestCase):
 
         # Have another unit enter the relation.
         relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
-        harness.add_relation_unit(relation_id, "juju-controller/1")
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
         self.harness.update_relation_data(
             relation_id,
-            "juju-controller/1",
+            f"{APP_NAME}/1",
             {
                 "db-bind-address": "192.168.1.100",
                 "agent-id": "9",
@@ -1908,15 +1909,15 @@ class TestCharm(unittest.TestCase):
         )
 
         # Assert that the second units agent bind address is in the data bag.
-        app_data = harness.get_relation_data(relation_id, "juju-controller")
+        app_data = harness.get_relation_data(relation_id, APP_NAME)
         exp = {"0": "192.168.1.17", "9": "192.168.1.100"}
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), exp)
 
         # Remove the second unit.
-        harness.remove_relation_unit(relation_id, "juju-controller/1")
+        harness.remove_relation_unit(relation_id, f"{APP_NAME}/1")
 
         # Assert that the second unit's address is gone from the data bag.
-        app_data = harness.get_relation_data(relation_id, "juju-controller")
+        app_data = harness.get_relation_data(relation_id, APP_NAME)
         exp = {"0": "192.168.1.17"}
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), exp)
 
@@ -2720,17 +2721,17 @@ class TestCharm(unittest.TestCase):
 
         harness.set_leader()
         relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
-        harness.add_relation_unit(relation_id, "juju-controller/1")
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
         harness.update_relation_data(
             relation_id,
-            "juju-controller/1",
+            f"{APP_NAME}/1",
             {
                 "db-bind-address": "192.168.1.100",
                 "agent-id": "9",
             },
         )
 
-        app_data = harness.get_relation_data(relation_id, "juju-controller")
+        app_data = harness.get_relation_data(relation_id, APP_NAME)
         expected = {"0": "192.168.1.17", "9": "192.168.1.100"}
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), expected)
 
@@ -2741,7 +2742,7 @@ class TestCharm(unittest.TestCase):
         )
         harness.charm._on_dbcluster_relation_departed(event)
 
-        app_data = harness.get_relation_data(relation_id, "juju-controller")
+        app_data = harness.get_relation_data(relation_id, APP_NAME)
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), expected)
         mock_reload_config.assert_not_called()
 
@@ -2757,10 +2758,10 @@ class TestCharm(unittest.TestCase):
         mock_get_agent_id.return_value = "1"
 
         relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
-        harness.add_relation_unit(relation_id, "juju-controller/2")
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/2")
         harness.update_relation_data(
             relation_id,
-            "juju-controller/2",
+            f"{APP_NAME}/2",
             {
                 "db-bind-address": "192.168.1.100",
                 "agent-id": "2",
@@ -2777,13 +2778,13 @@ class TestCharm(unittest.TestCase):
             {"db-bind-addresses": json.dumps(stale)},
         )
 
-        app_data = harness.get_relation_data(relation_id, "juju-controller")
+        app_data = harness.get_relation_data(relation_id, APP_NAME)
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), stale)
 
         mock_reload_config.reset_mock()
         harness.set_leader()
 
-        app_data = harness.get_relation_data(relation_id, "juju-controller")
+        app_data = harness.get_relation_data(relation_id, APP_NAME)
         expected = {"1": "192.168.1.17", "2": "192.168.1.100"}
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), expected)
         mock_reload_config.assert_called_once()

@@ -68,9 +68,7 @@ class TopologyPathsTest(unittest.TestCase):
                 charm_cls = load_entry_point_class(topology)
 
                 self.assertTrue(issubclass(charm_cls, JujuControllerCharm))
-                own_names = {
-                    name for name in vars(charm_cls) if not name.startswith("__")
-                }
+                own_names = {name for name in vars(charm_cls) if not name.startswith("__")}
                 self.assertEqual(
                     own_names,
                     {"_data_dir", "_runtime_config_path"},
