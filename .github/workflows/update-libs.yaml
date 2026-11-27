@@ -17,9 +17,15 @@ jobs:
           fetch-depth: 0
 
       - name: Check libs
+        # fetch-libs needs a charmcraft.yaml and writes into the project
+        # directory, but the library files belong to the common source tree.
         run: |
           sudo snap install charmcraft --classic --channel latest/stable
-          charmcraft fetch-lib
+          cd machines
+          charmcraft fetch-libs
+          rsync -a lib/charms/ ../common/lib/charms/
+          cd ..
+          rm -rf machines/lib
 
       - uses: tibdex/github-app-token@v2
         id: generate-token

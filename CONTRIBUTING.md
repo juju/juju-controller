@@ -8,9 +8,11 @@ sudo snap install astral-uv --classic
 
 ## Setting up the environment
 
-Create and activate a virtualenv with the development requirements:
+The charm source lives under `common/`. Create and activate a virtualenv with
+the development requirements:
 
 ```
+cd common
 uv venv
 source .venv/bin/activate
 uv pip install ".[dev]"
@@ -21,11 +23,12 @@ uv pip install ".[dev]"
 The Python operator framework includes a very nice harness for testing
 operator behaviour without full deployment. Just `run_tests`:
 
+    cd common
     ./run_tests
 
 The `run_tests` script runs `ruff` lint and format checks. They will report
 error but don't fix any file. To let `ruff` fix trivial errors automatically,
-activate the virtualenv and run:
+activate the virtualenv and run from `common/`:
 
 ```console
 $ ruff check --preview --fix src/ tests/
@@ -36,12 +39,13 @@ We run format after check to make sure all fixes from ruff are re-formatted corr
 
 ## Deploying
 
-Before you deploy your modified controller charm, you will need to pack it using Charmcraft:
+Before you deploy your modified controller charm, you will need to pack it using Charmcraft. Both `machines/` and `kubernetes/` pack the shared source in `common/`, which requires Charmcraft's monorepo mode:
 ```console
-$ charmcraft pack
+$ cd machines  # or kubernetes
+$ CHARMCRAFT_EXPERIMENTAL_MONOREPO=1 charmcraft pack
 ...
 Charms packed:
-    juju-controller_[...].charm
+    controller_[...].charm
 ```
 
 If deploying on LXD, you can bootstrap Juju using the `--controller-charm-path` flag, and providing the path to your packed charm.
@@ -55,7 +59,7 @@ $ charmcraft register [new-name]
 ```
 and upload the modified charm under this name:
 ```console
-$ charmcraft upload *.charm --name [new-name] --release latest/stable
+$ charmcraft upload kubernetes/*.charm --name [new-name] --release latest/stable
 Revision 1 of [new-name] created
 Revision released to latest/stable
 ```
@@ -71,15 +75,16 @@ $ juju bootstrap microk8s c \
 
 To release a new version of the controller charm, first pack the charm as above:
 ```console
-$ charmcraft pack
+$ CHARMCRAFT_EXPERIMENTAL_MONOREPO=1 charmcraft pack
 ...
 Charms packed:
-    juju-controller_[...].charm
+    controller_[...].charm
 ```
 
-Then, upload under the name `juju-controller`:
+Then, upload under the name `juju-controller` (the packed metadata name is
+`controller`; the upload target selects the Charmhub identity):
 ```console
-$ charmcraft upload *.charm --name juju-controller
+$ charmcraft upload machines/*.charm --name juju-controller
 Revision [XX] of 'juju-controller' created
 ```
 
@@ -91,7 +96,7 @@ Revision [XX] of charm 'juju-controller' released to latest/stable, 3.0/stable
 
 You can also do the upload and release in a single step if you'd like:
 ```console
-$ charmcraft upload *.charm --name juju-controller --release latest/stable --release 3.0/stable
+$ charmcraft upload machines/*.charm --name juju-controller --release latest/stable --release 3.0/stable
 Revision [XX] of 'juju-controller' created
 Revision [XX] of charm 'juju-controller' released to latest/stable, 3.0/stable
 ```

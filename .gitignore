@@ -9,4 +9,9 @@ venv
 /.idea/
 /.vscode/
 .envrc
-/src/juju_controller.egg-info/
+/common/src/juju_controller.egg-info/
+# Charmcraft's charmlib check downloads fresh copies here when packing from
+# the topology descriptors; the checked-in libraries live in common/lib only.
+/lib/
+/machines/lib/
+/kubernetes/lib/

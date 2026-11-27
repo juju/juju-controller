@@ -59,6 +59,102 @@ api-addresses:
 ca-cert: fake
 """
 
+# The charm source lives in common/, which intentionally has no
+# charmcraft.yaml: the packable descriptors are machines/charmcraft.yaml and
+# kubernetes/charmcraft.yaml. ops.testing.Harness looks for charm metadata
+# next to the charm module, so the schema the tests rely on is declared here
+# and must be kept in sync with the descriptors. The name stays
+# "juju-controller" because the tests address peer units as
+# "juju-controller/<n>" via harness.charm.app.name.
+CHARM_META = """
+name: juju-controller
+provides:
+  dashboard:
+    interface: juju-dashboard
+    optional: true
+  website:
+    interface: http
+    optional: true
+  metrics-endpoint:
+    interface: prometheus_scrape
+    optional: true
+  grafana-dashboard:
+    interface: grafana_dashboard
+    optional: true
+requires:
+  charm-tracing:
+    interface: tracing
+    limit: 1
+    optional: true
+  charm-tracing-ca-cert:
+    interface: certificate_transfer
+    limit: 1
+    optional: true
+  workload-tracing:
+    interface: tracing
+    limit: 1
+    optional: true
+  workload-tracing-ca-cert:
+    interface: certificate_transfer
+    limit: 1
+    optional: true
+  s3-backend:
+    interface: s3
+    limit: 1
+    optional: true
+  loki-push-api:
+    interface: loki_push_api
+    limit: 1
+    optional: true
+  loki-push-api-ca-cert:
+    interface: certificate_transfer
+    limit: 1
+    optional: true
+peers:
+  dbcluster:
+    interface: dbcluster
+"""
+
+CHARM_CONFIG = """
+options:
+  controller-url:
+    default: ""
+    description: The URL used to access the controller API.
+    type: string
+  identity-provider-url:
+    default: ""
+    description: The URL used to access an external identity provider.
+    type: string
+  is-juju:
+    default: true
+    description: Whether this is a standalone Juju controller
+    type: boolean
+  workload-tracing-stack-traces:
+    default: false
+    description: Whether stack traces should be added per workload tracing span.
+    type: boolean
+  workload-tracing-sample-ratio:
+    default: 0.1
+    description: The workload tracing sampling ratio (must be between 0 and 1).
+    type: float
+  workload-tracing-tail-sampling-threshold:
+    default: "1ms"
+    description: The workload tracing tail sampling threshold as a duration string.
+    type: string
+  workload-tracing-insecure-skip-verify:
+    default: false
+    description: Whether workload tracing should skip TLS certificate verification.
+    type: boolean
+  loki-insecure-skip-verify:
+    default: false
+    description: Whether Loki should skip TLS certificate verification.
+    type: boolean
+  loki-org-id:
+    default: ""
+    description: The Loki organization ID to use when pushing logs.
+    type: string
+"""
+
 
 def tracing_provider_data(http_url="http://tempo-http:4318", grpc_url="tempo-grpc:4317"):
     return TracingProviderAppData(
@@ -89,12 +185,12 @@ class TestCharm(unittest.TestCase):
             patcher = patch(f"controlsocket.ControlSocketClient.{method}")
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.harness = Harness(JujuControllerCharm)
+        self.harness = Harness(JujuControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
         self.addCleanup(self.harness.cleanup)
         self.harness.begin()
 
     def test_start_sets_active_status(self):
-        harness = Harness(JujuControllerCharm)
+        harness = Harness(JujuControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
         self.addCleanup(harness.cleanup)
         harness.begin()
         harness.charm.on.start.emit()

@@ -7,11 +7,16 @@ Ensure that the following documents have been read:
 
 If guidance conflicts, Juju Hook Lifecycle rules take precedence.
 
+The controller charm has a single source tree under `common/`. The `machines/`
+and `kubernetes/` directories contain only their Charmcraft descriptors, which
+pack the common source.
+
 ## Setup
 
 Create and activate a virtualenv, and install the development requirements:
-   
+
 ```
+cd common
 virtualenv -p python3 venv
 source venv/bin/activate
 uv pip install ".[dev]"
@@ -31,18 +36,28 @@ Install `charmcraft` using snaps:
 sudo snap install charmcraft --classic
 ```
 
-Then run charmcraft pack:
+Then run charmcraft pack from a topology project directory. Both descriptors
+use `../common` as their Charmcraft source, which requires Charmcraft's
+monorepo mode:
 
 ```
-charmcraft pack -v
+cd machines  # or kubernetes
+CHARMCRAFT_EXPERIMENTAL_MONOREPO=1 charmcraft pack -v
 ```
 
 ## Updating libs
 
+The `charm-libs` declarations live in the descriptors, while the library files
+belong to `common/lib`. Refresh them from a descriptor project and move the
+result into the common source:
+
 ```
+cd machines
 charmcraft fetch-libs
+rsync -a lib/charms/ ../common/lib/charms/
+rm -rf lib
 ```
 
 ## Running Tests
 
-- `./run_tests`
+- `common/run_tests`

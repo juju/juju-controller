@@ -28,14 +28,17 @@ jobs:
       run: pip install uv
 
     - name: Create uv virtualenv
+      working-directory: common
       run: uv venv
 
     - name: Install dependencies for testing
+      working-directory: common
       run: |
         source .venv/bin/activate
         uv pip install ".[dev]"
 
     - name: Run tests
+      working-directory: common
       run: |
         source .venv/bin/activate
         ./run_tests
@@ -68,14 +71,20 @@ jobs:
         # We use latest because there's no 4.x track yet.
         run: sudo snap install charmcraft --classic --channel=latest/stable
 
-      - name: Pack charm
-        run: sg lxd -c "charmcraft pack"
+      - name: Pack charms
+        # The descriptors pack the shared source in ../common, which requires
+        # Charmcraft's monorepo mode.
+        run: |
+          sg lxd -c "cd machines && CHARMCRAFT_EXPERIMENTAL_MONOREPO=1 charmcraft pack"
+          sg lxd -c "cd kubernetes && CHARMCRAFT_EXPERIMENTAL_MONOREPO=1 charmcraft pack"
 
       - name: Upload charm artifact
         uses: actions/upload-artifact@v4
         with:
           name: charm
-          path: "*.charm"
+          path: |
+            machines/*.charm
+            kubernetes/*.charm
 
   channel:
     name: Select Charmhub channel
@@ -136,7 +145,7 @@ jobs:
         run: |
           # We use latest because there's no 4.x track yet.
           sudo snap install charmcraft --channel latest/stable --classic
-          for FILE in *.charm; do
+          for FILE in machines/*.charm kubernetes/*.charm; do
             echo "Uploading: $FILE"
             charmcraft upload --name "$CHARM_NAME" --release "${{ needs.channel.outputs.test }}" "$FILE" 
           done
