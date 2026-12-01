@@ -22,6 +22,14 @@ source venv/bin/activate
 uv pip install ".[dev]"
 ```
 
+Create the machines test virtualenv (it shares the common source and the
+checked-in libraries):
+
+```
+cd machine
+uv sync --all-groups
+```
+
 Install `astral-uv` using snaps:
 
 ```
@@ -68,4 +76,4 @@ rm -rf lib
 ## Running Tests
 
 - `./run_tests` — from the repository root; runs each project suite in that
-  project's own virtualenv. Projects without a test suite are skipped.
+  project's own virtualenv.

@@ -12,37 +12,40 @@ env:
   CHARM_NAME_K8S: ${{ vars.CHARM_NAME }}-k8s
 
 jobs:
-
   unit-tests:
     name: Unit tests
     runs-on: ubuntu-latest
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-    - name: Set up Python
-      uses: actions/setup-python@v4
-      with:
-        python-version: '3.10'
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: "3.10"
 
-    - name: Install uv
-      run: pip install uv
+      - name: Install uv
+        run: pip install uv
 
-    - name: Create uv virtualenv
-      working-directory: common
-      run: uv venv
+      - name: Create uv virtualenv for common
+        working-directory: common
+        run: uv venv
 
-    - name: Install dependencies for testing
-      working-directory: common
-      run: |
-        source .venv/bin/activate
-        uv pip install ".[dev]"
+      - name: Install common dependencies for testing
+        working-directory: common
+        run: |
+          source .venv/bin/activate
+          uv pip install ".[dev]"
 
-    - name: Run tests
-      # The root runner drives every project suite in that project's own
-      # virtualenv; projects without a tests/ directory are skipped.
-      run: ./run_tests
+      - name: Install machines test dependencies
+        working-directory: machines
+        run: uv sync --all-groups
+
+      - name: Run tests
+        # The root runner drives every project suite in that project's own
+        # virtualenv
+        run: ./run_tests
 
   build:
     name: Build charm
@@ -55,7 +58,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v4
         with:
-          python-version: '3.10'
+          python-version: "3.10"
 
       - name: Install uv
         run: pip install uv
@@ -104,35 +107,34 @@ jobs:
       release: ${{ steps.channel.outputs.release }}
 
     steps:
-    - name: Select Charmhub channel
-      id: channel
-      shell: bash
-      run: |
-        set -eux
-        case ${{ github.ref_name }} in
-          3.* | 4.*)
-            TRACK=$(echo "${{ github.ref_name }}" | awk -F "-" '{print $1}')
-            DO_RELEASE=true
-            ;;
-          main)
-            TRACK="latest"
-            DO_RELEASE=true
-            ;;
-          *)
-            TRACK="latest"
-            DO_RELEASE=false  # Don't release feature branches
-            ;;
-        esac
-        
-        # Feature branches will be released to the 'latest' track, so we need
-        # to include the branch name to disambiguate.
-        BRANCH="${{ github.ref_name }}-${{ github.sha }}"
-        
-        echo "test=$TRACK/edge/$BRANCH" >> "$GITHUB_OUTPUT"
-        if [[ "$DO_RELEASE" == 'true' ]]; then
-          echo "release=$TRACK/edge" >> "$GITHUB_OUTPUT"
-        fi
+      - name: Select Charmhub channel
+        id: channel
+        shell: bash
+        run: |
+          set -eux
+          case ${{ github.ref_name }} in
+            3.* | 4.*)
+              TRACK=$(echo "${{ github.ref_name }}" | awk -F "-" '{print $1}')
+              DO_RELEASE=true
+              ;;
+            main)
+              TRACK="latest"
+              DO_RELEASE=true
+              ;;
+            *)
+              TRACK="latest"
+              DO_RELEASE=false  # Don't release feature branches
+              ;;
+          esac
 
+          # Feature branches will be released to the 'latest' track, so we need
+          # to include the branch name to disambiguate.
+          BRANCH="${{ github.ref_name }}-${{ github.sha }}"
+
+          echo "test=$TRACK/edge/$BRANCH" >> "$GITHUB_OUTPUT"
+          if [[ "$DO_RELEASE" == 'true' ]]; then
+            echo "release=$TRACK/edge" >> "$GITHUB_OUTPUT"
+          fi
 
   upload:
     name: Upload to Charmhub
@@ -167,7 +169,6 @@ jobs:
             charmcraft upload --name "$CHARM_NAME_K8S" --release "${{ needs.channel.outputs.test }}" "$FILE"
           done
 
-
   integration:
     name: Integration tests (${{ matrix.test_name }})
     runs-on: ubuntu-latest
@@ -189,73 +190,73 @@ jobs:
             cloud: microk8s
 
     steps:
-    - name: Save charmcraft logs as artifact
-      if: always() && steps.charmcraft.outcome != 'skipped'
-      uses: actions/upload-artifact@v4
-      with:
-        name: charmcraft-upload-logs-${{ matrix.test_name }}
-        path: ~/.local/state/charmcraft/log/
-      continue-on-error: true
+      - name: Save charmcraft logs as artifact
+        if: always() && steps.charmcraft.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: charmcraft-upload-logs-${{ matrix.test_name }}
+          path: ~/.local/state/charmcraft/log/
+        continue-on-error: true
 
-    - name: Setup LXD
-      if: matrix.cloud == 'lxd'
-      uses: canonical/setup-lxd@2fa6235ef2dfd3288e0de09edac03f2ebf922968
+      - name: Setup LXD
+        if: matrix.cloud == 'lxd'
+        uses: canonical/setup-lxd@2fa6235ef2dfd3288e0de09edac03f2ebf922968
 
-    - name: Set up MicroK8s
-      if: matrix.cloud == 'microk8s'
-      uses: balchua/microk8s-actions@v0.4.2
-      with:
-        channel: "1.36-strict/stable"
-        addons: '["dns", "hostpath-storage"]'
+      - name: Set up MicroK8s
+        if: matrix.cloud == 'microk8s'
+        uses: balchua/microk8s-actions@v0.4.2
+        with:
+          channel: "1.36-strict/stable"
+          addons: '["dns", "hostpath-storage"]'
 
-    - name: Install Juju
-      run: |
-        sudo snap install juju --channel 4.0/stable
+      - name: Install Juju
+        run: |
+          sudo snap install juju --channel 4.0/stable
 
-    - name: Bootstrap on LXD
-      if: matrix.cloud == 'lxd'
-      run: |
-        juju bootstrap lxd c \
-          --bootstrap-base=${{ matrix.bootstrap_base }} \
-          --controller-charm-channel=${{ needs.channel.outputs.test }}
-
-    - name: Bootstrap on MicroK8s
-      if: matrix.cloud == 'microk8s'
-      run: |
-        sg snap_microk8s <<EOF
-          juju bootstrap microk8s c \
+      - name: Bootstrap on LXD
+        if: matrix.cloud == 'lxd'
+        run: |
+          juju bootstrap lxd c \
+            --bootstrap-base=${{ matrix.bootstrap_base }} \
             --controller-charm-channel=${{ needs.channel.outputs.test }}
-        EOF
 
-    - name: Check charm status
-      run: |
-        juju switch controller
-        juju status
+      - name: Bootstrap on MicroK8s
+        if: matrix.cloud == 'microk8s'
+        run: |
+          sg snap_microk8s <<EOF
+            juju bootstrap microk8s c \
+              --controller-charm-channel=${{ needs.channel.outputs.test }}
+          EOF
 
-        start_time="$(date -u +%s)"
-        until [[ $(juju status --format=json 2>/dev/null | jq -r '.applications.controller["application-status"].current') == "active" ]]; do
-          echo "Waiting for controller to become active..."
+      - name: Check charm status
+        run: |
+          juju switch controller
           juju status
-          sleep 10
 
-          elapsed=$(( $(date -u +%s) - start_time ))
-          if [[ ${elapsed} -ge 600 ]]; then
-            echo "Timed out waiting for controller to become active"
+          start_time="$(date -u +%s)"
+          until [[ $(juju status --format=json 2>/dev/null | jq -r '.applications.controller["application-status"].current') == "active" ]]; do
+            echo "Waiting for controller to become active..."
             juju status
-            exit 1
-          fi
-        done
+            sleep 10
 
-    - name: Get some info for debugging
-      if: failure()
-      run: |
-        set -x
-        set +e
-        juju status -m controller
-        juju debug-log -m controller --replay
-        sg snap_microk8s <<EOF
-          microk8s.kubectl -n controller-c get all
-          microk8s.kubectl -n controller-c get -o yaml pod/controller-0
-        EOF
+            elapsed=$(( $(date -u +%s) - start_time ))
+            if [[ ${elapsed} -ge 600 ]]; then
+              echo "Timed out waiting for controller to become active"
+              juju status
+              exit 1
+            fi
+          done
+
+      - name: Get some info for debugging
+        if: failure()
+        run: |
+          set -x
+          set +e
+          juju status -m controller
+          juju debug-log -m controller --replay
+          sg snap_microk8s <<EOF
+            microk8s.kubectl -n controller-c get all
+            microk8s.kubectl -n controller-c get -o yaml pod/controller-0
+          EOF
 
     # TODO: test integration with dashboard / ha-proxy

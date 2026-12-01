@@ -4,12 +4,11 @@
 """Verify the fixed topology paths declared by the artifact entry points.
 
 The common charm source owns all controller behaviour; the only
-topology-specific code is the pair of path classmethods in each entry
-point. These tests load the real entry point modules and check that they
-subclass the common charm, declare nothing beyond those two methods at
-class or module level, execute nothing beyond imports, the class
-definition, and the startup guard, leave the shared base class untouched,
-and produce the documented paths.
+topology-specific code is the pair of path classmethods in each entry point,
+plus the machine-only local snap installation that the machine entry point
+owns. These tests load the real entry point modules and check that they
+subclass the common charm, declare nothing beyond the expected names, and
+produce the documented paths.
 """
 
 import ast
@@ -21,6 +20,18 @@ from controller_charm import JujuControllerCharm
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
+MACHINE_SNAP_INSTALL_NAMES = {
+    "RESOURCE_NAME",
+    "SNAP_FILE_NAME",
+    "ASSERT_FILE_NAME",
+    "SNAP_NAME",
+    "_on_install",
+    "_install_jujud_snap",
+    "_jujud_installed",
+    "_extract_jujud_bundle",
+    "_run_snap",
+}
+
 # Captured before any entry point module is executed: an entry point must
 # never monkeypatch the shared base class.
 PRISTINE_BASE_CLASS_NAMES = frozenset(vars(JujuControllerCharm))
@@ -30,11 +41,37 @@ EXPECTED_PATHS = {
         "class_name": "MachinesControllerCharm",
         "data_dir": "/var/snap/jujud/common",
         "runtime_config_path": "/var/snap/jujud/current/runtime.conf",
+        "own_names": {"_data_dir", "_runtime_config_path"} | MACHINE_SNAP_INSTALL_NAMES,
+        # The machine entry point owns the local snap installation: its
+        # imports and its two exception classes are part of that contract.
+        "module_names": {
+            "main",
+            "JujuControllerCharm",
+            "logging",
+            "logger",
+            "shlex",
+            "shutil",
+            "subprocess",
+            "tarfile",
+            "tempfile",
+            "Path",
+            "SnapCommandException",
+            "SnapBundleException",
+            "MachinesControllerCharm",
+        },
+        "classes": [
+            "SnapCommandException",
+            "SnapBundleException",
+            "MachinesControllerCharm",
+        ],
     },
     "kubernetes": {
         "class_name": "KubernetesControllerCharm",
         "data_dir": "/var/lib/juju/controller",
         "runtime_config_path": "/var/lib/juju/controller/runtime.conf",
+        "own_names": {"_data_dir", "_runtime_config_path"},
+        "module_names": {"main", "JujuControllerCharm", "KubernetesControllerCharm"},
+        "classes": ["KubernetesControllerCharm"],
     },
 }
 
@@ -65,6 +102,25 @@ def _is_main_guard(node):
         and len(test.comparators) == 1
         and isinstance(test.comparators[0], ast.Constant)
         and test.comparators[0].value == "__main__"
+    )
+
+
+def _is_logger_setup(node):
+    """Report whether a node is the conventional module logger assignment."""
+    return (
+        isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "logger"
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Attribute)
+        and isinstance(node.value.func.value, ast.Name)
+        and node.value.func.value.id == "logging"
+        and node.value.func.attr == "getLogger"
+        and len(node.value.args) == 1
+        and isinstance(node.value.args[0], ast.Name)
+        and node.value.args[0].id == "__name__"
+        and not node.value.keywords
     )
 
 
@@ -102,22 +158,16 @@ class TopologyPathsTest(unittest.TestCase):
                     for name in vars(charm_cls)
                     if not name.startswith("__") and name != "_abc_impl"
                 }
-                self.assertEqual(
-                    own_names,
-                    {"_data_dir", "_runtime_config_path"},
-                )
+                self.assertEqual(own_names, expected["own_names"])
 
     def test_entry_point_modules_export_only_the_entry_surface(self):
-        """The module namespace holds only the imports and the charm class."""
+        """The module namespace holds only the imports and declared classes."""
         for topology, expected in EXPECTED_PATHS.items():
             with self.subTest(topology=topology):
                 module = load_entry_point_module(topology)
 
                 names = {name for name in vars(module) if not name.startswith("__")}
-                self.assertEqual(
-                    names,
-                    {"main", "JujuControllerCharm", expected["class_name"]},
-                )
+                self.assertEqual(names, expected["module_names"])
                 # The base class must be the shared one, not a rebinding.
                 self.assertIs(module.JujuControllerCharm, JujuControllerCharm)
 
@@ -127,10 +177,10 @@ class TopologyPathsTest(unittest.TestCase):
             with self.subTest(topology=topology):
                 tree = ast.parse((REPO_ROOT / topology / "src" / "charm.py").read_text())
 
-                # A second class or helper function at module level would
-                # be module-level behaviour outside the common source.
+                # A second unexpected class, or a helper function at module
+                # level, would be behaviour outside the expected surface.
                 classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
-                self.assertEqual([node.name for node in classes], [expected["class_name"]])
+                self.assertEqual([node.name for node in classes], expected["classes"])
 
                 violations = []
                 for node in tree.body:
@@ -147,6 +197,10 @@ class TopologyPathsTest(unittest.TestCase):
                                 f"non-call statements in the __main__ guard: {non_calls}"
                             )
                         continue
+                    if isinstance(node, ast.Assign) and _is_logger_setup(node):
+                        # The conventional module logger is safe, side-effect-
+                        # free initialisation; any other assignment is not.
+                        continue
                     if (
                         isinstance(node, ast.Expr)
                         and isinstance(node.value, ast.Constant)
@@ -160,8 +214,8 @@ class TopologyPathsTest(unittest.TestCase):
                     violations,
                     [],
                     f"{topology}: an entry point may only import, define the charm "
-                    "class, carry a docstring, and call main() under the "
-                    "__main__ guard",
+                    "classes, carry a docstring, set up the module logger, and "
+                    "call main() under the __main__ guard",
                 )
 
     def test_entry_points_do_not_mutate_the_shared_base(self):

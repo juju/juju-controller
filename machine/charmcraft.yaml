@@ -63,6 +63,16 @@ peers:
   dbcluster:
     interface: dbcluster
 
+resources:
+  jujud-snap:
+    type: file
+    filename: jujud-snap.tar
+    description: |
+      Deterministic controller snap installation material. It contains the
+      jujud snap and, when selected at bootstrap, the assertion snapd must
+      acknowledge before installing the signed snap. It is never resolved from
+      a snap store channel at unit install time.
+
 parts:
   charm:
     plugin: uv

@@ -18,6 +18,14 @@ source .venv/bin/activate
 uv pip install ".[dev]"
 ```
 
+Create the machines test virtualenv (it shares the common source and the
+checked-in libraries):
+
+```
+cd machines
+uv sync --all-groups
+```
+
 ## Testing
 
 The Python operator framework includes a very nice harness for testing
