@@ -8,6 +8,7 @@ import os
 import secrets
 import urllib.parse
 from pathlib import Path
+from typing import Any, cast
 
 import yaml
 from charms.certificate_transfer_interface.v1.certificate_transfer import (
@@ -348,6 +349,7 @@ class JujuControllerCharm(CharmBase):
             )
             logger.error("cannot read controller API port from agent configuration: %s", e)
             return None
+
         return [
             {
                 "metrics_path": "/introspection/metrics",
@@ -634,15 +636,21 @@ class JujuControllerCharm(CharmBase):
             raise AgentConfException("runtime.conf key 'api-addresses' is not a list")
 
         parsed_url = urllib.parse.urlsplit("//" + api_addresses[0])
+        # The port attribute is an int if present, else it's None.
+        # This check is intentional, as port 0 is not a usable port.
         if not parsed_url.port:
             raise AgentConfException("API address does not include port")
         return parsed_url.port
 
     def ca_cert(self) -> str:
         """Return the controller's CA certificate."""
-        return self._controller_runtime_config("ca-cert")
+        ca_cert = self._controller_runtime_config("ca-cert")
+        if not isinstance(ca_cert, str):
+            raise AgentConfException("runtime.conf key 'ca-cert' missing or of the wrong type")
 
-    def _controller_runtime_config(self, key: str):
+        return ca_cert
+
+    def _controller_runtime_config(self, key: str) -> Any:
         """Read a value (by key) from the runtime.conf file on disk.
 
         In snap mode the file is read from the current revision symlink;
@@ -722,10 +730,10 @@ class JujuControllerCharm(CharmBase):
         sample_ratio = float(self.config["workload-tracing-sample-ratio"])
         self._validate_open_telemetry_sample_ratio(sample_ratio)
         return (
-            self.config["workload-tracing-stack-traces"],
+            cast(bool, self.config["workload-tracing-stack-traces"]),
             sample_ratio,
-            self.config["workload-tracing-tail-sampling-threshold"],
-            self.config["workload-tracing-insecure-skip-verify"],
+            cast(str, self.config["workload-tracing-tail-sampling-threshold"]),
+            cast(bool, self.config["workload-tracing-insecure-skip-verify"]),
         )
 
     def _current_s3_config(self):
