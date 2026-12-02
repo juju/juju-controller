@@ -1,0 +1,13 @@
+juju:
+  channel: 4.1/stable
+
+providers:
+  microk8s:
+    channel: 1.36-strict/stable
+    enable: true
+    bootstrap: false
+    addons:
+      - hostpath-storage
+      - dns
+      - rbac
+      - metallb:10.64.140.43-10.64.140.49

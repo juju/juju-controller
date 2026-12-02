@@ -6,33 +6,24 @@ sudo snap install charmcraft --classic --channel latest/stable
 sudo snap install astral-uv --classic
 ```
 
-## Setting up the environment
+You also need `make` to run local development tasks.
 
-Create and activate a virtualenv with the development requirements:
+## Local development tasks
 
-```
-uv venv
-source .venv/bin/activate
-uv pip install ".[dev]"
-```
-
-## Testing
-
-The Python operator framework includes a very nice harness for testing
-operator behaviour without full deployment. Just `run_tests`:
-
-    ./run_tests
-
-The `run_tests` script runs `ruff` lint and format checks. They will report
-error but don't fix any file. To let `ruff` fix trivial errors automatically,
-activate the virtualenv and run:
+Use `make` to run formatting, linting, and testing:
 
 ```console
-$ ruff check --preview --fix src/ tests/
-$ ruff format --preview src/ tests/
+$ make help
+all             Run all quick, local commands
+help            Display help
+format          Format and auto-fix with ruff
+lint            Lint with ruff, type-check with pyright, and check code spelling with codespell
+unit            Run unit tests. To provide extra args, use: make unit ARGS='extra_args'
+integration     Run integration tests
 ```
 
-We run format after check to make sure all fixes from ruff are re-formatted correctly.
+Running `make` with no target prints this help. `make all` runs `format`,
+`lint` and `unit`, so it may modify files. Run it before you push and create a PR.
 
 ## Deploying
 
@@ -66,6 +57,18 @@ $ juju bootstrap microk8s c \
 --controller-charm-path=[new-name]
 --controller-charm-channel=latest/stable
 ```
+
+## Activate local virtualenv
+
+The `make` commands don't need an activated virtualenv. If you
+need to activate it for local development:
+
+```
+uv sync --frozen --group dev
+source .venv/bin/activate
+```
+
+The `uv sync` command creates a local virtualenv for you.
 
 ## Releasing
 
