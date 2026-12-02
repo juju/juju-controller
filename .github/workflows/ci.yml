@@ -26,10 +26,12 @@ jobs:
 
     - name: Install uv
       uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+      with:
+        enable-cache: false
 
     - name: Install dependencies for testing
       run: |
-        uv sync --frozen --extra dev
+        uv sync --locked --extra dev
 
     - name: Run tests
       run: |
@@ -44,16 +46,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
-        with:
-          python-version: '3.10'
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
-
       - name: Set up LXD
-        uses: canonical/setup-lxd@8c6a87bfb56aa48f3fb9b830baa18562d8bfd4ee  # 1.0.0
+        uses: canonical/setup-lxd@8c6a87bfb56aa48f3fb9b830baa18562d8bfd4ee  # v1
 
       - name: Add runner to lxd group
         run: |
@@ -134,7 +128,7 @@ jobs:
           sudo snap install charmcraft --channel latest/stable --classic
           for FILE in *.charm; do
             echo "Uploading: $FILE"
-            charmcraft upload --name "$CHARM_NAME" --release "${{ needs.channel.outputs.test }}" "$FILE" 
+            charmcraft upload --name "$CHARM_NAME" --release "${{ needs.channel.outputs.test }}" "$FILE"
           done
 
 
@@ -169,11 +163,11 @@ jobs:
 
     - name: Setup LXD
       if: matrix.cloud == 'lxd'
-      uses: canonical/setup-lxd@8c6a87bfb56aa48f3fb9b830baa18562d8bfd4ee  # 1.0.0
+      uses: canonical/setup-lxd@8c6a87bfb56aa48f3fb9b830baa18562d8bfd4ee  # v1
 
     - name: Set up MicroK8s
       if: matrix.cloud == 'microk8s'
-      uses: balchua/microk8s-actions@65ff1f88f8ecd153879a9b6955659f3144b27714  # 0.4.2
+      uses: balchua/microk8s-actions@65ff1f88f8ecd153879a9b6955659f3144b27714  # v0.4.2
       with:
         channel: "1.36-strict/stable"
         addons: '["dns", "hostpath-storage"]'
