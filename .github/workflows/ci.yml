@@ -169,10 +169,8 @@ jobs:
             bootstrap_base: ubuntu@26.04
           - test_name: microk8s
             cloud: microk8s
-            bootstrap_base: ubuntu@24.04
           - test_name: k8s
             cloud: k8s
-            bootstrap_base: ubuntu@24.04
 
     steps:
     - name: Checkout code
@@ -186,9 +184,8 @@ jobs:
 
     - name: Bootstrap on LXD
       if: matrix.cloud == 'lxd'
-      # Concierge's LXD provider registers Juju's "localhost" cloud.
       run: |
-        juju bootstrap localhost "lxd" \
+        juju bootstrap lxd "lxd" \
           --bootstrap-base=${{ matrix.bootstrap_base }} \
           --controller-charm-channel=${{ needs.channel.outputs.test }}
 
