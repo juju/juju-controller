@@ -2,6 +2,7 @@
 # Copyright 2021 Canonical Ltd.
 # Licensed under the GPLv3, see LICENSE file for details.
 
+import abc
 import json
 import logging
 import os
@@ -37,7 +38,7 @@ from unixsocket import APIError
 logger = logging.getLogger(__name__)
 
 
-class JujuControllerCharm(CharmBase):
+class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
     METRICS_USERNAME_KEY = "metrics-username"
     METRICS_PASSWORD_KEY = "metrics-password"
     DB_BIND_ADDR_KEY = "db-bind-address"
@@ -47,11 +48,13 @@ class JujuControllerCharm(CharmBase):
     _stored = StoredState()
 
     @classmethod
+    @abc.abstractmethod
     def _data_dir(cls) -> str:
         """Return the root data directory for the running controller."""
         ...
 
     @classmethod
+    @abc.abstractmethod
     def _runtime_config_path(cls) -> str:
         """Return the path to the controller runtime.conf file."""
         ...

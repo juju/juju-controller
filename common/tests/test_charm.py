@@ -4,6 +4,7 @@
 import ipaddress
 import json
 import os
+import pathlib
 import unittest
 from unittest.mock import Mock, mock_open, patch
 
@@ -171,6 +172,39 @@ class FixedPathControllerCharm(JujuControllerCharm):
         return "/var/lib/juju/controller/runtime.conf"
 
 
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+class TestHarnessSchemaMatchesDescriptors(unittest.TestCase):
+    """The inline Harness schema must stay in sync with both descriptors.
+
+    The packable descriptors live in machines/charmcraft.yaml and
+    kubernetes/charmcraft.yaml while common/ intentionally has none, so the
+    schema the Harness tests rely on is declared inline above. These tests
+    prove the inline copies still match the real descriptors, so a
+    descriptor-only edit cannot leave the tests exercising a stale schema.
+    """
+
+    def test_charm_meta_matches_both_descriptors(self):
+        inline = yaml.safe_load(CHARM_META)
+        self.assertEqual(set(inline), {"name", "provides", "requires", "peers"})
+        for topology in ("machines", "kubernetes"):
+            with self.subTest(topology=topology):
+                descriptor = yaml.safe_load((REPO_ROOT / topology / "charmcraft.yaml").read_text())
+                for section in ("name", "provides", "requires", "peers"):
+                    self.assertEqual(descriptor[section], inline[section])
+
+    def test_charm_config_matches_both_descriptors(self):
+        # Full dict equality covers the option types, defaults, and
+        # descriptions, not just the option names.
+        inline = yaml.safe_load(CHARM_CONFIG)
+        self.assertEqual(set(inline), {"options"})
+        for topology in ("machines", "kubernetes"):
+            with self.subTest(topology=topology):
+                descriptor = yaml.safe_load((REPO_ROOT / topology / "charmcraft.yaml").read_text())
+                self.assertEqual(descriptor["config"], inline)
+
+
 def tracing_provider_data(http_url="http://tempo-http:4318", grpc_url="tempo-grpc:4317"):
     return TracingProviderAppData(
         receivers=[
@@ -210,6 +244,13 @@ class TestCharm(unittest.TestCase):
         harness.begin()
         harness.charm.on.start.emit()
         self.assertIsInstance(harness.charm.unit.status, ActiveStatus)
+
+    def test_incomplete_subclass_fails_to_instantiate(self):
+        class IncompleteControllerCharm(JujuControllerCharm):
+            """A subclass that forgot to define the fixed topology paths."""
+
+        with self.assertRaises(TypeError):
+            Harness(IncompleteControllerCharm, meta=CHARM_META, config=CHARM_CONFIG).begin()
 
     def test_dashboard_relation_joined(self):
         harness = self.harness
