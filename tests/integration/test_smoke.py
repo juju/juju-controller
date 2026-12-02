@@ -12,5 +12,6 @@ def test_controller_charm_is_active(controller: jubilant.Juju) -> None:
     """The juju-controller charm reaches active status after bootstrap."""
     controller.wait(
         lambda status: jubilant.all_active(status, "controller"),
+        error=jubilant.any_error,
         timeout=10 * 60,
     )
