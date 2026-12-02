@@ -11,8 +11,29 @@ env:
 
 jobs:
 
-  check:
-    name: Lint and run unit tests
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    # ruff and pyright target Python 3.10 (see pyproject.toml), so linting
+    # once is enough.
+    container:
+      image: python:3.10
+    steps:
+    - name: Check out code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+      with:
+        enable-cache: false
+
+    - name: Run lint
+      run: make lint
+
+  unit:
+    name: Unit tests (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -30,15 +51,12 @@ jobs:
       with:
         enable-cache: false
 
-    - name: Run lint
-      run: make lint
-
     - name: Run unit tests
       run: make unit
 
   build:
     name: Build charm
-    needs: [check]
+    needs: [lint, unit]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
