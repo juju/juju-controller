@@ -8,6 +8,8 @@ on:
   workflow_dispatch:
 env:
   CHARM_NAME: ${{ vars.CHARM_NAME }}
+  # Fail instead of silently re-locking when uv.lock is out of date.
+  UV_LOCKED: "1"
 
 jobs:
 
