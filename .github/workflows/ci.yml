@@ -17,23 +17,21 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
     - name: Set up Python
-      uses: actions/setup-python@v4
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
       with:
         python-version: '3.10'
 
     - name: Install uv
-      run: pip install uv
-
-    - name: Create uv virtualenv
-      run: uv venv
+      uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+      with:
+        enable-cache: false
 
     - name: Install dependencies for testing
       run: |
-        source .venv/bin/activate
-        uv pip install ".[dev]"
+        uv sync --locked --extra dev
 
     - name: Run tests
       run: |
@@ -46,18 +44,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v4
-        with:
-          python-version: '3.10'
-
-      - name: Install uv
-        run: pip install uv
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up LXD
-        uses: canonical/setup-lxd@90d76101915da56a42a562ba766b1a77019242fd
+        uses: canonical/setup-lxd@8c6a87bfb56aa48f3fb9b830baa18562d8bfd4ee  # v1
 
       - name: Add runner to lxd group
         run: |
@@ -72,7 +62,7 @@ jobs:
         run: sg lxd -c "charmcraft pack"
 
       - name: Upload charm artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: charm
           path: "*.charm"
@@ -104,11 +94,11 @@ jobs:
             DO_RELEASE=false  # Don't release feature branches
             ;;
         esac
-        
+
         # Feature branches will be released to the 'latest' track, so we need
         # to include the branch name to disambiguate.
         BRANCH="${{ github.ref_name }}-${{ github.sha }}"
-        
+
         echo "test=$TRACK/edge/$BRANCH" >> "$GITHUB_OUTPUT"
         if [[ "$DO_RELEASE" == 'true' ]]; then
           echo "release=$TRACK/edge" >> "$GITHUB_OUTPUT"
@@ -122,11 +112,11 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Download packed charm
         id: download
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
           name: charm
 
@@ -138,7 +128,7 @@ jobs:
           sudo snap install charmcraft --channel latest/stable --classic
           for FILE in *.charm; do
             echo "Uploading: $FILE"
-            charmcraft upload --name "$CHARM_NAME" --release "${{ needs.channel.outputs.test }}" "$FILE" 
+            charmcraft upload --name "$CHARM_NAME" --release "${{ needs.channel.outputs.test }}" "$FILE"
           done
 
 
@@ -165,7 +155,7 @@ jobs:
     steps:
     - name: Save charmcraft logs as artifact
       if: always() && steps.charmcraft.outcome != 'skipped'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
       with:
         name: charmcraft-upload-logs-${{ matrix.test_name }}
         path: ~/.local/state/charmcraft/log/
@@ -173,18 +163,18 @@ jobs:
 
     - name: Setup LXD
       if: matrix.cloud == 'lxd'
-      uses: canonical/setup-lxd@2fa6235ef2dfd3288e0de09edac03f2ebf922968
+      uses: canonical/setup-lxd@8c6a87bfb56aa48f3fb9b830baa18562d8bfd4ee  # v1
 
     - name: Set up MicroK8s
       if: matrix.cloud == 'microk8s'
-      uses: balchua/microk8s-actions@v0.4.2
+      uses: balchua/microk8s-actions@65ff1f88f8ecd153879a9b6955659f3144b27714  # v0.4.2
       with:
         channel: "1.36-strict/stable"
         addons: '["dns", "hostpath-storage"]'
 
     - name: Install Juju
       run: |
-        sudo snap install juju --channel 4.0/stable
+        sudo snap install juju --channel 4.1/stable
 
     - name: Bootstrap on LXD
       if: matrix.cloud == 'lxd'
