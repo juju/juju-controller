@@ -16,7 +16,7 @@ lint:  ## Lint with ruff, type-check with pyright, and check code spelling with 
 	uv run --group dev ruff format --preview --check
 	# pyright also type-checks tests/integration/, which imports jubilant and
 	# pytest, so it needs the integration group installed alongside dev too.
-	PYTHONPATH=src:lib uv run --group dev --group integration pyright
+	uv run --group dev --group integration pyright
 	uv run --group dev codespell
 
 unit:  ## Run unit tests. To provide extra args, use: make unit ARGS='extra_args'
