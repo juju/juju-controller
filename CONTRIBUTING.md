@@ -21,14 +21,15 @@ uv pip install ".[dev]"
 ## Testing
 
 The Python operator framework includes a very nice harness for testing
-operator behaviour without full deployment. Just `run_tests`:
+operator behaviour without full deployment. Just `run_tests` from the
+repository root:
 
-    cd common
     ./run_tests
 
-The `run_tests` script runs `ruff` lint and format checks. They will report
-error but don't fix any file. To let `ruff` fix trivial errors automatically,
-activate the virtualenv and run from `common/`:
+The `run_tests` script runs `ruff` lint and format checks per project. They
+will report error but don't fix any file. To let `ruff` fix trivial errors
+automatically, activate the project's virtualenv and run from the project
+directory:
 
 ```console
 $ ruff check --preview --fix src/ tests/

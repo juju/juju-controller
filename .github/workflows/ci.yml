@@ -40,10 +40,9 @@ jobs:
         uv pip install ".[dev]"
 
     - name: Run tests
-      working-directory: common
-      run: |
-        source .venv/bin/activate
-        ./run_tests
+      # The root runner drives every project suite in that project's own
+      # virtualenv; projects without a tests/ directory are skipped.
+      run: ./run_tests
 
   build:
     name: Build charm

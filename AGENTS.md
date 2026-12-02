@@ -60,4 +60,5 @@ rm -rf lib
 
 ## Running Tests
 
-- `common/run_tests`
+- `./run_tests` — from the repository root; runs each project suite in that
+  project's own virtualenv. Projects without a test suite are skipped.

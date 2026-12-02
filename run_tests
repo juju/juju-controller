@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Copyright 2026 Canonical Ltd.
+# Licensed under the GPLv3, see LICENSE file for details.
+
+set -e
+
+# Run the unit tests of every charm project from the repository root.
+#
+# Each project runs in a subshell with its own virtualenv and its own ruff
+# configuration, so a failure in one project stops the whole run and a venv
+# activated for one project cannot leak into the next. The kubernetes project
+# has no test suite: its entry point is covered by the entry-point tests in
+# common/tests/test_paths.py, and it is skipped here until it gains a
+# tests/ directory.
+#
+# Extra arguments are passed to unittest discovery in every project, e.g.
+#     ./run_tests tests.test_charm.TestCharm
+
+PROJECTS="common machines kubernetes"
+
+for project in $PROJECTS; do
+  if [ ! -d "$project/tests" ]; then
+    echo "== $project: no test suite, skipping"
+    continue
+  fi
+
+  echo "== $project"
+  (
+    cd "$project"
+
+    # Prefer the project's own virtualenv over an inherited VIRTUAL_ENV:
+    # each project locks its own test dependency set.
+    if [ -d .venv/ ]; then
+      . .venv/bin/activate
+    elif [ -d venv/ ]; then
+      . venv/bin/activate
+    elif [ -z "$VIRTUAL_ENV" ]; then
+      echo "no virtualenv found in $PWD; see AGENTS.md for the setup" >&2
+      exit 1
+    fi
+
+    if [ -n "$PYTHONPATH" ]; then
+      export PYTHONPATH=":$PYTHONPATH"
+    fi
+    # The topology projects share the common source and the checked-in
+    # libraries: src holds the entry point, ../common/src the shared
+    # charm code, and ../common/lib the charm libraries that the packed
+    # payload uses.
+    case "$project" in
+    common) export PYTHONPATH="src:lib$PYTHONPATH" ;;
+    *) export PYTHONPATH="src:../common/src:../common/lib$PYTHONPATH" ;;
+    esac
+
+    coverage run --source=src -m unittest -v "$@"
+    coverage report -m
+    ruff check --preview src/ tests/
+    ruff format --preview --check src/ tests/
+  )
+done
