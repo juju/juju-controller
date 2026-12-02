@@ -10,8 +10,6 @@ juju:
   channel: 4.1/stable
 
 providers:
-  lxd:
-    enable: true
   microk8s:
     channel: 1.36-strict/stable
     enable: true
