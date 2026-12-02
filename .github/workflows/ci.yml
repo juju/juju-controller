@@ -195,8 +195,10 @@ jobs:
     - name: Bootstrap on MicroK8s
       if: matrix.cloud == 'microk8s'
       run: |
-        juju bootstrap microk8s "microk8s" \
-          --controller-charm-channel=${{ needs.channel.outputs.test }}
+        sg snap_microk8s <<EOF
+          juju bootstrap microk8s "microk8s" \
+            --controller-charm-channel=${{ needs.channel.outputs.test }}
+        EOF
 
     - name: Bootstrap on Canonical k8s
       if: matrix.cloud == 'k8s'
