@@ -1,8 +1,5 @@
 juju:
   channel: 4.1/stable
-  model-defaults:
-    test-mode: "true"
-    automatically-retry-hooks: "true"
 
 providers:
   lxd:

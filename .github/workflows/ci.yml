@@ -182,11 +182,18 @@ jobs:
     - name: Prepare with concierge
       run: sudo concierge prepare -v -c ".github/concierge-${{ matrix.cloud }}.yaml"
 
+    # The Concierge configs set "bootstrap: false". Concierge ignores
+    # extra-bootstrap-args, model-defaults and bootstrap-constraints in that
+    # case, so we pass them on the juju bootstrap commands below instead.
+    # The values come from the Concierge presets:
+    # https://canonical.com/juju/docs/concierge/reference/presets/
     - name: Bootstrap on LXD
       if: matrix.cloud == 'lxd'
       run: |
         juju bootstrap lxd "lxd" \
           --bootstrap-base=${{ matrix.bootstrap_base }} \
+          --model-default test-mode=true \
+          --model-default automatically-retry-hooks=false \
           --controller-charm-channel=${{ needs.channel.outputs.test }}
 
     - name: Bootstrap on MicroK8s
@@ -194,6 +201,9 @@ jobs:
       run: |
         sg snap_microk8s <<EOF
           juju bootstrap microk8s "microk8s" \
+            --config bootstrap-timeout=1800 \
+            --model-default test-mode=true \
+            --model-default automatically-retry-hooks=false \
             --controller-charm-channel=${{ needs.channel.outputs.test }}
         EOF
 
@@ -201,6 +211,10 @@ jobs:
       if: matrix.cloud == 'k8s'
       run: |
         juju bootstrap k8s "k8s" \
+          --config bootstrap-timeout=1800 \
+          --bootstrap-constraints root-disk=2G \
+          --model-default test-mode=true \
+          --model-default automatically-retry-hooks=false \
           --controller-charm-channel=${{ needs.channel.outputs.test }}
 
     - name: Install uv
