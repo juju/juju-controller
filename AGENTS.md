@@ -24,7 +24,7 @@ To see available make targets:
 make help
 ```
 
-To quickly run all quality checks
+To quickly run all quality checks:
 
 ```
 make all

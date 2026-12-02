@@ -14,15 +14,16 @@ Use `make` to run formatting, linting, and testing:
 
 ```console
 $ make help
-all             Run lint and unit tests (the default target)
-help            Show this help
+all             Run all quick, local commands
+help            Display help
 format          Format and auto-fix with ruff
 lint            Lint with ruff, type-check with pyright, and check code spelling with codespell
 unit            Run unit tests. To provide extra args, use: make unit ARGS='extra_args'
 integration     Run integration tests
 ```
 
-Run `make all` before you push and create a PR.
+Running `make` with no target prints this help. `make all` runs `format`,
+`lint` and `unit`, so it may modify files. Run it before you push and create a PR.
 
 ## Deploying
 
@@ -59,7 +60,7 @@ $ juju bootstrap microk8s c \
 
 ## Activate local virtualenv
 
-The `make` commands doesn't need an activated virtualenv. If you
+The `make` commands don't need an activated virtualenv. If you
 need to activate it for local development:
 
 ```
