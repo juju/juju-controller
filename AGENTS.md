@@ -45,6 +45,13 @@ cd machines  # or kubernetes
 CHARMCRAFT_EXPERIMENTAL_MONOREPO=1 charmcraft pack -v
 ```
 
+Verify the packed archives against their descriptors before uploading (the
+CI build job blocks the upload on the same check):
+
+```
+./scripts/check_charm_archives.sh machines kubernetes
+```
+
 ## Updating libs
 
 The `charm-libs` declarations live in the descriptors, while the library files

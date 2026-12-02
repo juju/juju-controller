@@ -79,6 +79,15 @@ jobs:
           sg lxd -c "cd machines && CHARMCRAFT_EXPERIMENTAL_MONOREPO=1 charmcraft pack"
           sg lxd -c "cd kubernetes && CHARMCRAFT_EXPERIMENTAL_MONOREPO=1 charmcraft pack"
 
+      - name: Install yq
+        run: sudo snap install yq
+
+      # Blocks the artifact upload on the packed-payload contract: the
+      # correct entry point, shared modules, observability assets, and
+      # descriptor-equal metadata and config.
+      - name: Verify packed archive contracts
+        run: ./scripts/check_charm_archives.sh machines kubernetes
+
       - name: Upload charm artifact
         uses: actions/upload-artifact@v4
         with:
