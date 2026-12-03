@@ -61,7 +61,7 @@ ca-cert: fake
 """
 
 # The charm source lives in common/, which intentionally has no
-# charmcraft.yaml: the packable descriptors are machines/charmcraft.yaml and
+# charmcraft.yaml: the packable descriptors are machine/charmcraft.yaml and
 # kubernetes/charmcraft.yaml. ops.testing.Harness looks for charm metadata
 # next to the charm module, so the schema the tests rely on is declared here
 # and must be kept in sync with the descriptors. The name matches the
@@ -178,7 +178,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 class TestHarnessSchemaMatchesDescriptors(unittest.TestCase):
     """The inline Harness schema must stay in sync with both descriptors.
 
-    The packable descriptors live in machines/charmcraft.yaml and
+    The packable descriptors live in machine/charmcraft.yaml and
     kubernetes/charmcraft.yaml while common/ intentionally has none, so the
     schema the Harness tests rely on is declared inline above. These tests
     prove the inline copies still match the real descriptors, so a
@@ -188,7 +188,7 @@ class TestHarnessSchemaMatchesDescriptors(unittest.TestCase):
     def test_charm_meta_matches_both_descriptors(self):
         inline = yaml.safe_load(CHARM_META)
         self.assertEqual(set(inline), {"name", "provides", "requires", "peers"})
-        for topology in ("machines", "kubernetes"):
+        for topology in ("machine", "kubernetes"):
             with self.subTest(topology=topology):
                 descriptor = yaml.safe_load((REPO_ROOT / topology / "charmcraft.yaml").read_text())
                 for section in ("name", "provides", "requires", "peers"):
@@ -199,7 +199,7 @@ class TestHarnessSchemaMatchesDescriptors(unittest.TestCase):
         # descriptions, not just the option names.
         inline = yaml.safe_load(CHARM_CONFIG)
         self.assertEqual(set(inline), {"options"})
-        for topology in ("machines", "kubernetes"):
+        for topology in ("machine", "kubernetes"):
             with self.subTest(topology=topology):
                 descriptor = yaml.safe_load((REPO_ROOT / topology / "charmcraft.yaml").read_text())
                 self.assertEqual(descriptor["config"], inline)

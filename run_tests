@@ -16,7 +16,7 @@ set -e
 # Extra arguments are passed to unittest discovery in every project, e.g.
 #     ./run_tests tests.test_charm.TestCharm
 
-PROJECTS="common machines kubernetes"
+PROJECTS="common machine kubernetes"
 
 for project in $PROJECTS; do
   if [ ! -d "$project/tests" ]; then

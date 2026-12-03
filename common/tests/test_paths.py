@@ -26,7 +26,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 PRISTINE_BASE_CLASS_NAMES = frozenset(vars(JujuControllerCharm))
 
 EXPECTED_PATHS = {
-    "machines": {
+    "machine": {
         "class_name": "MachinesControllerCharm",
         "data_dir": "/var/snap/jujud/common",
         "runtime_config_path": "/var/snap/jujud/current/runtime.conf",

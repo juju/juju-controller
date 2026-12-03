@@ -76,7 +76,7 @@ jobs:
         # The descriptors pack the shared source in ../common, which requires
         # Charmcraft's monorepo mode.
         run: |
-          sg lxd -c "cd machines && CHARMCRAFT_EXPERIMENTAL_MONOREPO=1 charmcraft pack"
+          sg lxd -c "cd machine && CHARMCRAFT_EXPERIMENTAL_MONOREPO=1 charmcraft pack"
           sg lxd -c "cd kubernetes && CHARMCRAFT_EXPERIMENTAL_MONOREPO=1 charmcraft pack"
 
       - name: Install yq
@@ -86,14 +86,14 @@ jobs:
       # correct entry point, shared modules, observability assets, and
       # descriptor-equal metadata and config.
       - name: Verify packed archive contracts
-        run: ./scripts/check_charm_archives.sh machines kubernetes
+        run: ./scripts/check_charm_archives.sh machine kubernetes
 
       - name: Upload charm artifact
         uses: actions/upload-artifact@v4
         with:
           name: charm
           path: |
-            machines/*.charm
+            machine/*.charm
             kubernetes/*.charm
 
   channel:
@@ -158,7 +158,7 @@ jobs:
           # The topologies publish to distinct Charmhub packages so their
           # identical platform entries do not collide: the machines artifact
           # goes to $CHARM_NAME and the Kubernetes artifact to $CHARM_NAME_K8S.
-          for FILE in machines/*.charm; do
+          for FILE in machine/*.charm; do
             echo "Uploading: $FILE"
             charmcraft upload --name "$CHARM_NAME" --release "${{ needs.channel.outputs.test }}" "$FILE"
           done

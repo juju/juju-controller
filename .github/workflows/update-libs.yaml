@@ -21,11 +21,11 @@ jobs:
         # directory, but the library files belong to the common source tree.
         run: |
           sudo snap install charmcraft --classic --channel latest/stable
-          cd machines
+          cd machine
           charmcraft fetch-libs
           rsync -a lib/charms/ ../common/lib/charms/
           cd ..
-          rm -rf machines/lib
+          rm -rf machine/lib
 
       - uses: tibdex/github-app-token@v2
         id: generate-token

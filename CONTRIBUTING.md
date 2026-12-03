@@ -40,9 +40,9 @@ We run format after check to make sure all fixes from ruff are re-formatted corr
 
 ## Deploying
 
-Before you deploy your modified controller charm, you will need to pack it using Charmcraft. Both `machines/` and `kubernetes/` pack the shared source in `common/`, which requires Charmcraft's monorepo mode:
+Before you deploy your modified controller charm, you will need to pack it using Charmcraft. Both `machine/` and `kubernetes/` pack the shared source in `common/`, which requires Charmcraft's monorepo mode:
 ```console
-$ cd machines  # or kubernetes
+$ cd machine  # or kubernetes
 $ CHARMCRAFT_EXPERIMENTAL_MONOREPO=1 charmcraft pack
 ...
 Charms packed:
@@ -81,7 +81,7 @@ $ juju bootstrap microk8s c \
 
 To release a new version of the controller charm, pack each topology you intend to publish:
 ```console
-$ cd machines  # or kubernetes
+$ cd machine  # or kubernetes
 $ CHARMCRAFT_EXPERIMENTAL_MONOREPO=1 charmcraft pack
 ...
 Charms packed:
@@ -94,7 +94,7 @@ under `juju-controller` and the Kubernetes artifacts under
 target selects the Charmhub identity). `charmcraft upload` accepts a single
 file, so loop over the platform artifacts:
 ```console
-$ for FILE in machines/*.charm; do charmcraft upload "$FILE" --name juju-controller; done
+$ for FILE in machine/*.charm; do charmcraft upload "$FILE" --name juju-controller; done
 Revision [XX] of 'juju-controller' created
 ...
 $ for FILE in kubernetes/*.charm; do charmcraft upload "$FILE" --name juju-controller-k8s; done
@@ -112,7 +112,7 @@ Revision [XX] of charm 'juju-controller-k8s' released to latest/stable, 3.0/stab
 
 You can also do the upload and release in a single step per topology if you'd like:
 ```console
-$ for FILE in machines/*.charm; do charmcraft upload "$FILE" --name juju-controller --release latest/stable --release 3.0/stable; done
+$ for FILE in machine/*.charm; do charmcraft upload "$FILE" --name juju-controller --release latest/stable --release 3.0/stable; done
 Revision [XX] of 'juju-controller' created
 Revision [XX] of charm 'juju-controller' released to latest/stable, 3.0/stable
 ...

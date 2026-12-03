@@ -7,7 +7,7 @@ Ensure that the following documents have been read:
 
 If guidance conflicts, Juju Hook Lifecycle rules take precedence.
 
-The controller charm has a single source tree under `common/`. The `machines/`
+The controller charm has a single source tree under `common/`. The `machine/`
 and `kubernetes/` directories contain only their Charmcraft descriptors, which
 pack the common source.
 
@@ -41,7 +41,7 @@ use `../common` as their Charmcraft source, which requires Charmcraft's
 monorepo mode:
 
 ```
-cd machines  # or kubernetes
+cd machine  # or kubernetes
 CHARMCRAFT_EXPERIMENTAL_MONOREPO=1 charmcraft pack -v
 ```
 
@@ -49,7 +49,7 @@ Verify the packed archives against their descriptors before uploading (the
 CI build job blocks the upload on the same check):
 
 ```
-./scripts/check_charm_archives.sh machines kubernetes
+./scripts/check_charm_archives.sh machine kubernetes
 ```
 
 ## Updating libs
@@ -59,7 +59,7 @@ belong to `common/lib`. Refresh them from a descriptor project and move the
 result into the common source:
 
 ```
-cd machines
+cd machine
 charmcraft fetch-libs
 rsync -a lib/charms/ ../common/lib/charms/
 rm -rf lib
