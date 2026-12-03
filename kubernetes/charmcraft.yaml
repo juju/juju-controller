@@ -1,4 +1,4 @@
-name: juju-controller
+name: controller
 title: Juju Controller Charm
 description: |
   The Juju controller charm is used to expose various pieces
@@ -66,9 +66,14 @@ peers:
 parts:
   charm:
     plugin: uv
-    source: .
+    source: ../common
     build-packages: [git]
     build-snaps: [astral-uv]
+    # The common source has no src/charm.py; each artifact overlays its own
+    # minimal entry point onto the primed common tree.
+    override-prime: |
+      craftctl default
+      cp "$CRAFT_PROJECT_DIR/src/charm.py" "$CRAFT_PRIME/src/charm.py"
 
 platforms:
   ubuntu@22.04:amd64:

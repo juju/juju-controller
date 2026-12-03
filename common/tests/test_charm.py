@@ -4,6 +4,7 @@
 import ipaddress
 import json
 import os
+import pathlib
 import unittest
 from unittest.mock import Mock, mock_open, patch
 
@@ -21,7 +22,7 @@ from charms.tempo_coordinator_k8s.v0.tracing import (
 from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus
 from ops.testing import Harness
 
-from charm import AgentConfException, JujuControllerCharm
+from controller_charm import AgentConfException, JujuControllerCharm
 from controlsocket import APIError
 from unixsocket import ConnectionError as SocketConnectionError
 
@@ -59,6 +60,150 @@ api-addresses:
 ca-cert: fake
 """
 
+# The charm source lives in common/, which intentionally has no
+# charmcraft.yaml: the packable descriptors are machine/charmcraft.yaml and
+# kubernetes/charmcraft.yaml. ops.testing.Harness looks for charm metadata
+# next to the charm module, so the schema the tests rely on is declared here
+# and must be kept in sync with the descriptors. The name matches the
+# packaged metadata: "controller" is the application name used by the charm
+# in both topologies, while the Charmhub package names (juju-controller,
+# juju-controller-k8s) are selected at upload time.
+APP_NAME = "controller"
+
+CHARM_META = """
+name: controller
+provides:
+  dashboard:
+    interface: juju-dashboard
+    optional: true
+  website:
+    interface: http
+    optional: true
+  metrics-endpoint:
+    interface: prometheus_scrape
+    optional: true
+  grafana-dashboard:
+    interface: grafana_dashboard
+    optional: true
+requires:
+  charm-tracing:
+    interface: tracing
+    limit: 1
+    optional: true
+  charm-tracing-ca-cert:
+    interface: certificate_transfer
+    limit: 1
+    optional: true
+  workload-tracing:
+    interface: tracing
+    limit: 1
+    optional: true
+  workload-tracing-ca-cert:
+    interface: certificate_transfer
+    limit: 1
+    optional: true
+  s3-backend:
+    interface: s3
+    limit: 1
+    optional: true
+  loki-push-api:
+    interface: loki_push_api
+    limit: 1
+    optional: true
+  loki-push-api-ca-cert:
+    interface: certificate_transfer
+    limit: 1
+    optional: true
+peers:
+  dbcluster:
+    interface: dbcluster
+"""
+
+CHARM_CONFIG = """
+options:
+  controller-url:
+    default: ""
+    description: The URL used to access the controller API.
+    type: string
+  identity-provider-url:
+    default: ""
+    description: The URL used to access an external identity provider.
+    type: string
+  is-juju:
+    default: true
+    description: Whether this is a standalone Juju controller
+    type: boolean
+  workload-tracing-stack-traces:
+    default: false
+    description: Whether stack traces should be added per workload tracing span.
+    type: boolean
+  workload-tracing-sample-ratio:
+    default: 0.1
+    description: The workload tracing sampling ratio (must be between 0 and 1).
+    type: float
+  workload-tracing-tail-sampling-threshold:
+    default: "1ms"
+    description: The workload tracing tail sampling threshold as a duration string.
+    type: string
+  workload-tracing-insecure-skip-verify:
+    default: false
+    description: Whether workload tracing should skip TLS certificate verification.
+    type: boolean
+  loki-insecure-skip-verify:
+    default: false
+    description: Whether Loki should skip TLS certificate verification.
+    type: boolean
+  loki-org-id:
+    default: ""
+    description: The Loki organization ID to use when pushing logs.
+    type: string
+"""
+
+
+class FixedPathControllerCharm(JujuControllerCharm):
+    """Test charm with the controller paths of the Kubernetes artifact fixed."""
+
+    @classmethod
+    def _data_dir(cls) -> str:
+        return "/var/lib/juju/controller"
+
+    @classmethod
+    def _runtime_config_path(cls) -> str:
+        return "/var/lib/juju/controller/runtime.conf"
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+class TestHarnessSchemaMatchesDescriptors(unittest.TestCase):
+    """The inline Harness schema must stay in sync with both descriptors.
+
+    The packable descriptors live in machine/charmcraft.yaml and
+    kubernetes/charmcraft.yaml while common/ intentionally has none, so the
+    schema the Harness tests rely on is declared inline above. These tests
+    prove the inline copies still match the real descriptors, so a
+    descriptor-only edit cannot leave the tests exercising a stale schema.
+    """
+
+    def test_charm_meta_matches_both_descriptors(self):
+        inline = yaml.safe_load(CHARM_META)
+        self.assertEqual(set(inline), {"name", "provides", "requires", "peers"})
+        for topology in ("machine", "kubernetes"):
+            with self.subTest(topology=topology):
+                descriptor = yaml.safe_load((REPO_ROOT / topology / "charmcraft.yaml").read_text())
+                for section in ("name", "provides", "requires", "peers"):
+                    self.assertEqual(descriptor[section], inline[section])
+
+    def test_charm_config_matches_both_descriptors(self):
+        # Full dict equality covers the option types, defaults, and
+        # descriptions, not just the option names.
+        inline = yaml.safe_load(CHARM_CONFIG)
+        self.assertEqual(set(inline), {"options"})
+        for topology in ("machine", "kubernetes"):
+            with self.subTest(topology=topology):
+                descriptor = yaml.safe_load((REPO_ROOT / topology / "charmcraft.yaml").read_text())
+                self.assertEqual(descriptor["config"], inline)
+
 
 def tracing_provider_data(http_url="http://tempo-http:4318", grpc_url="tempo-grpc:4317"):
     return TracingProviderAppData(
@@ -89,16 +234,23 @@ class TestCharm(unittest.TestCase):
             patcher = patch(f"controlsocket.ControlSocketClient.{method}")
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.harness = Harness(JujuControllerCharm)
+        self.harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
         self.addCleanup(self.harness.cleanup)
         self.harness.begin()
 
     def test_start_sets_active_status(self):
-        harness = Harness(JujuControllerCharm)
+        harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
         self.addCleanup(harness.cleanup)
         harness.begin()
         harness.charm.on.start.emit()
         self.assertIsInstance(harness.charm.unit.status, ActiveStatus)
+
+    def test_incomplete_subclass_fails_to_instantiate(self):
+        class IncompleteControllerCharm(JujuControllerCharm):
+            """A subclass that forgot to define the fixed topology paths."""
+
+        with self.assertRaises(TypeError):
+            Harness(IncompleteControllerCharm, meta=CHARM_META, config=CHARM_CONFIG).begin()
 
     def test_dashboard_relation_joined(self):
         harness = self.harness
@@ -110,7 +262,7 @@ class TestCharm(unittest.TestCase):
         relation_id = harness.add_relation("dashboard", "juju-dashboard")
         harness.add_relation_unit(relation_id, "juju-dashboard/0")
 
-        data = harness.get_relation_data(relation_id, "juju-controller")
+        data = harness.get_relation_data(relation_id, APP_NAME)
         self.assertEqual(data["controller-url"], "wss://controller/api")
         self.assertEqual(data["is-juju"], "True")
         self.assertEqual(data.get("identity-provider-url"), None)
@@ -120,7 +272,7 @@ class TestCharm(unittest.TestCase):
         harness.set_leader(True)
         relation_id = harness.add_relation("grafana-dashboard", "grafana-k8s")
 
-        relation_data = harness.get_relation_data(relation_id, "juju-controller")
+        relation_data = harness.get_relation_data(relation_id, APP_NAME)
         templates = json.loads(relation_data["dashboards"])["templates"]
         dashboard = json.loads(LZMABase64.decompress(templates["file:juju_controller"]["content"]))
 
@@ -138,12 +290,12 @@ class TestCharm(unittest.TestCase):
         harness.set_leader(False)
         relation_id = harness.add_relation("grafana-dashboard", "grafana-k8s")
 
-        relation_data = harness.get_relation_data(relation_id, "juju-controller")
+        relation_data = harness.get_relation_data(relation_id, APP_NAME)
         self.assertNotIn("dashboards", relation_data)
 
         harness.set_leader(True)
 
-        relation_data = harness.get_relation_data(relation_id, "juju-controller")
+        relation_data = harness.get_relation_data(relation_id, APP_NAME)
         self.assertIn("dashboards", relation_data)
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
@@ -153,7 +305,7 @@ class TestCharm(unittest.TestCase):
         self.harness.add_network(address="192.168.1.17", endpoint="metrics-endpoint")
         relation_id = self.harness.add_relation("metrics-endpoint", "prometheus-k8s")
 
-        relation_data = self.harness.get_relation_data(relation_id, "juju-controller")
+        relation_data = self.harness.get_relation_data(relation_id, APP_NAME)
         rules = json.loads(relation_data["alert_rules"])
         names = {
             rule["alert"]
@@ -213,14 +365,14 @@ class TestCharm(unittest.TestCase):
         relation_id = harness.add_relation("website", "haproxy")
         harness.add_relation_unit(relation_id, "haproxy/0")
 
-        data = harness.get_relation_data(relation_id, "juju-controller/0")
+        data = harness.get_relation_data(relation_id, f"{APP_NAME}/0")
         self.assertEqual(data["hostname"], "192.168.1.17")
         self.assertEqual(data["private-address"], "192.168.1.17")
         self.assertEqual(data["port"], "17070")
 
     @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_endpoint_relation(
@@ -256,7 +408,7 @@ class TestCharm(unittest.TestCase):
         harness.remove_relation(relation_id)
         mock_remove_user.assert_called_once_with(f"juju-metrics-r{relation_id}")
 
-    @patch("charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     def test_metrics_endpoint_non_leader_only_sets_unit_data(
         self, mock_add_user, mock_metrics_provider
@@ -269,8 +421,8 @@ class TestCharm(unittest.TestCase):
         mock_metrics_provider.return_value.set_scrape_job_spec.assert_called_once()
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_relations_share_user(
@@ -286,7 +438,7 @@ class TestCharm(unittest.TestCase):
         # Prometheus applications intentionally share one controller user.
         username = f"juju-metrics-r{first_id}"
         self.assertEqual(
-            harness.get_relation_data(second_id, "juju-controller"),
+            harness.get_relation_data(second_id, APP_NAME),
             {"metrics-username": username, "metrics-password": "passwd"},
         )
         mock_add_user.assert_called_with(username, "passwd")
@@ -303,8 +455,8 @@ class TestCharm(unittest.TestCase):
         mock_remove_user.assert_any_call(username)
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     def test_metrics_endpoint_binding_unresolved_defers_and_retries(
         self, mock_add_user, mock_metrics_provider, _
@@ -322,7 +474,7 @@ class TestCharm(unittest.TestCase):
         mock_add_user.assert_called_once_with(f"juju-metrics-r{relation_id}", "passwd")
         self.assertIn(
             f"juju-metrics-r{relation_id}",
-            harness.get_relation_data(relation_id, "juju-controller")["metrics-username"],
+            harness.get_relation_data(relation_id, APP_NAME)["metrics-username"],
         )
 
         notices = [n[0] for n in harness.framework._storage.notices("")]
@@ -332,7 +484,7 @@ class TestCharm(unittest.TestCase):
         harness.charm._on_metrics_reconcile(None)
         mock_provider_instance.update_scrape_job_spec.assert_called_once()
 
-    @patch("charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
     def test_metrics_endpoint_non_leader_binding_unresolved_defers(self, mock_metrics_provider):
         harness = self.harness
         mock_provider_instance = mock_metrics_provider.return_value
@@ -347,8 +499,8 @@ class TestCharm(unittest.TestCase):
         self.assertTrue(any("metrics_endpoint_relation_created" in n for n in notices))
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     def test_metrics_endpoint_update_scrape_job_spec_binding_unresolved(
         self, mock_add_user, mock_metrics_provider, _
@@ -367,8 +519,8 @@ class TestCharm(unittest.TestCase):
         mock_provider_instance.update_scrape_job_spec.assert_called_once()
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_ensure_user_recovers_from_409(
@@ -387,8 +539,8 @@ class TestCharm(unittest.TestCase):
         self.assertEqual(mock_add_user.call_count, 2)
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_ensure_user_recovers_from_500(
@@ -412,8 +564,8 @@ class TestCharm(unittest.TestCase):
         self.assertEqual(mock_add_user.call_count, 2)
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_remove_user_ignores_404(
@@ -433,8 +585,8 @@ class TestCharm(unittest.TestCase):
         self.assertEqual(mock_add_user.call_count, 2)
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_ensure_user_reraises_non_recoverable_error(
@@ -451,8 +603,8 @@ class TestCharm(unittest.TestCase):
         mock_remove_user.assert_not_called()
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_remove_user_reraises_non_404_error(
@@ -473,8 +625,8 @@ class TestCharm(unittest.TestCase):
         mock_remove_user.assert_called_once()
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     @patch("controlsocket.ControlSocketClient.remove_metrics_user")
     def test_metrics_ensure_user_retry_failure_propagates(
@@ -495,8 +647,8 @@ class TestCharm(unittest.TestCase):
         mock_remove_user.assert_called_once()
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password", new=lambda: "passwd")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password", new=lambda: "passwd")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     def test_metrics_endpoint_redefers_until_resolved(
         self, mock_add_user, mock_metrics_provider, _
@@ -522,8 +674,8 @@ class TestCharm(unittest.TestCase):
         mock_provider_instance.update_scrape_job_spec.assert_called_once()
 
     @patch("builtins.open", new_callable=mock_open, read_data=agent_conf)
-    @patch("charm.MetricsEndpointProvider", autospec=True)
-    @patch("charm.generate_password")
+    @patch("controller_charm.MetricsEndpointProvider", autospec=True)
+    @patch("controller_charm.generate_password")
     @patch("controlsocket.ControlSocketClient.add_metrics_user")
     def test_metrics_endpoint_password_stable_across_deferred_retry(
         self, mock_add_user, mock_generate_password, mock_metrics_provider, _
@@ -541,7 +693,7 @@ class TestCharm(unittest.TestCase):
         relation_id = harness.add_relation("metrics-endpoint", "prometheus-k8s")
 
         self.assertEqual(
-            harness.get_relation_data(relation_id, "juju-controller")["metrics-password"],
+            harness.get_relation_data(relation_id, APP_NAME)["metrics-password"],
             "first-pass",
         )
 
@@ -550,7 +702,7 @@ class TestCharm(unittest.TestCase):
         harness.charm._on_metrics_reconcile(None)
 
         self.assertEqual(
-            harness.get_relation_data(relation_id, "juju-controller")["metrics-password"],
+            harness.get_relation_data(relation_id, APP_NAME)["metrics-password"],
             "first-pass",
         )
         for call in mock_add_user.call_args_list:
@@ -1677,10 +1829,10 @@ class TestCharm(unittest.TestCase):
         # Its bind address should end up in the application data bindings list.
         # Note that the agent ID does not correspond with the unit's ID
         relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
-        harness.add_relation_unit(relation_id, "juju-controller/1")
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
         self.harness.update_relation_data(
             relation_id,
-            "juju-controller/1",
+            f"{APP_NAME}/1",
             {
                 "db-bind-address": "192.168.1.100",
                 "agent-id": "9",
@@ -1689,11 +1841,11 @@ class TestCharm(unittest.TestCase):
 
         mock_reload_config.assert_called_once()
 
-        unit_data = harness.get_relation_data(relation_id, "juju-controller/0")
+        unit_data = harness.get_relation_data(relation_id, f"{APP_NAME}/0")
         self.assertEqual(unit_data["db-bind-address"], "192.168.1.17")
         self.assertEqual(unit_data["agent-id"], "0")
 
-        app_data = harness.get_relation_data(relation_id, "juju-controller")
+        app_data = harness.get_relation_data(relation_id, APP_NAME)
         exp = {"0": "192.168.1.17", "9": "192.168.1.100"}
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), exp)
 
@@ -1712,10 +1864,10 @@ class TestCharm(unittest.TestCase):
         mock_get_agent_id.return_value = "0"
 
         relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
-        harness.add_relation_unit(relation_id, "juju-controller/1")
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
 
         self.harness.update_relation_data(
-            relation_id, "juju-controller/1", {"db-bind-address": "192.168.1.100"}
+            relation_id, f"{APP_NAME}/1", {"db-bind-address": "192.168.1.100"}
         )
 
         harness.evaluate_status()
@@ -1736,14 +1888,14 @@ class TestCharm(unittest.TestCase):
         mock_get_agent_id.return_value = "0"
 
         relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
-        harness.add_relation_unit(relation_id, "juju-controller/1")
-        bound = {"juju-controller/0": "192.168.1.17", "juju-controller/1": "192.168.1.100"}
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
+        bound = {f"{APP_NAME}/0": "192.168.1.17", f"{APP_NAME}/1": "192.168.1.100"}
         self.harness.update_relation_data(
             relation_id, harness.charm.app.name, {"db-bind-addresses": json.dumps(bound)}
         )
 
         file_path = os.path.join(
-            JujuControllerCharm._data_dir(),
+            FixedPathControllerCharm._data_dir(),
             "controller.conf",
         )
         self.assertEqual(mock_open.call_count, 2)
@@ -1787,10 +1939,10 @@ class TestCharm(unittest.TestCase):
 
         # Have another unit enter the relation.
         relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
-        harness.add_relation_unit(relation_id, "juju-controller/1")
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
         self.harness.update_relation_data(
             relation_id,
-            "juju-controller/1",
+            f"{APP_NAME}/1",
             {
                 "db-bind-address": "192.168.1.100",
                 "agent-id": "9",
@@ -1798,15 +1950,15 @@ class TestCharm(unittest.TestCase):
         )
 
         # Assert that the second units agent bind address is in the data bag.
-        app_data = harness.get_relation_data(relation_id, "juju-controller")
+        app_data = harness.get_relation_data(relation_id, APP_NAME)
         exp = {"0": "192.168.1.17", "9": "192.168.1.100"}
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), exp)
 
         # Remove the second unit.
-        harness.remove_relation_unit(relation_id, "juju-controller/1")
+        harness.remove_relation_unit(relation_id, f"{APP_NAME}/1")
 
         # Assert that the second unit's address is gone from the data bag.
-        app_data = harness.get_relation_data(relation_id, "juju-controller")
+        app_data = harness.get_relation_data(relation_id, APP_NAME)
         exp = {"0": "192.168.1.17"}
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), exp)
 
@@ -2610,17 +2762,17 @@ class TestCharm(unittest.TestCase):
 
         harness.set_leader()
         relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
-        harness.add_relation_unit(relation_id, "juju-controller/1")
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
         harness.update_relation_data(
             relation_id,
-            "juju-controller/1",
+            f"{APP_NAME}/1",
             {
                 "db-bind-address": "192.168.1.100",
                 "agent-id": "9",
             },
         )
 
-        app_data = harness.get_relation_data(relation_id, "juju-controller")
+        app_data = harness.get_relation_data(relation_id, APP_NAME)
         expected = {"0": "192.168.1.17", "9": "192.168.1.100"}
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), expected)
 
@@ -2631,7 +2783,7 @@ class TestCharm(unittest.TestCase):
         )
         harness.charm._on_dbcluster_relation_departed(event)
 
-        app_data = harness.get_relation_data(relation_id, "juju-controller")
+        app_data = harness.get_relation_data(relation_id, APP_NAME)
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), expected)
         mock_reload_config.assert_not_called()
 
@@ -2647,10 +2799,10 @@ class TestCharm(unittest.TestCase):
         mock_get_agent_id.return_value = "1"
 
         relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
-        harness.add_relation_unit(relation_id, "juju-controller/2")
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/2")
         harness.update_relation_data(
             relation_id,
-            "juju-controller/2",
+            f"{APP_NAME}/2",
             {
                 "db-bind-address": "192.168.1.100",
                 "agent-id": "2",
@@ -2667,75 +2819,16 @@ class TestCharm(unittest.TestCase):
             {"db-bind-addresses": json.dumps(stale)},
         )
 
-        app_data = harness.get_relation_data(relation_id, "juju-controller")
+        app_data = harness.get_relation_data(relation_id, APP_NAME)
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), stale)
 
         mock_reload_config.reset_mock()
         harness.set_leader()
 
-        app_data = harness.get_relation_data(relation_id, "juju-controller")
+        app_data = harness.get_relation_data(relation_id, APP_NAME)
         expected = {"1": "192.168.1.17", "2": "192.168.1.100"}
         self.assertEqual(json.loads(app_data["db-bind-addresses"]), expected)
         mock_reload_config.assert_called_once()
-
-    @patch.dict(os.environ, {"PEBBLE_SOCKET": "/charm/container/pebble.socket"})
-    def test_snap_topology_not_detected_when_pebble_socket_set(self):
-        self.assertFalse(JujuControllerCharm._is_snap())
-        self.assertEqual(JujuControllerCharm._data_dir(), "/var/lib/juju/controller")
-
-    @patch.dict(os.environ, {"JUJU_CONTAINER_NAMES": "api-server"})
-    @patch("os.path.exists", return_value=False)
-    def test_caas_topology_detected_via_container_names(self, _):
-        self.assertFalse(JujuControllerCharm._is_snap())
-        self.assertEqual(JujuControllerCharm._data_dir(), "/var/lib/juju/controller")
-
-    @patch.dict(os.environ, {"JUJU_CONTAINER_NAMES": "api-server"})
-    def test_caas_data_dir(self):
-        self.assertEqual(
-            JujuControllerCharm._data_dir(),
-            "/var/lib/juju/controller",
-        )
-
-    @patch.dict(os.environ, {"JUJU_CONTAINER_NAMES": "api-server"})
-    def test_caas_sockets_dir(self):
-        self.assertEqual(
-            JujuControllerCharm._sockets_dir(),
-            "/var/lib/juju/controller/sockets",
-        )
-
-    @patch.dict(os.environ, {"JUJU_CONTAINER_NAMES": "api-server"})
-    def test_caas_controller_config_path(self):
-        self.assertEqual(
-            JujuControllerCharm._controller_config_path(),
-            "/var/lib/juju/controller/controller.conf",
-        )
-
-    @patch.dict(os.environ, {})
-    @patch("os.path.exists", side_effect=lambda p: p == "/var/snap/jujud")
-    def test_snap_data_dir(self, _):
-        self.assertTrue(JujuControllerCharm._is_snap())
-        self.assertEqual(
-            JujuControllerCharm._data_dir(),
-            "/var/snap/jujud/common",
-        )
-
-    @patch.dict(os.environ, {})
-    @patch("os.path.exists", side_effect=lambda p: p == "/var/snap/jujud")
-    def test_snap_sockets_dir(self, _):
-        self.assertTrue(JujuControllerCharm._is_snap())
-        self.assertEqual(
-            JujuControllerCharm._sockets_dir(),
-            "/var/snap/jujud/common/sockets",
-        )
-
-    @patch.dict(os.environ, {})
-    @patch("os.path.exists", side_effect=lambda p: p == "/var/snap/jujud")
-    def test_snap_controller_config_path(self, _):
-        self.assertTrue(JujuControllerCharm._is_snap())
-        self.assertEqual(
-            JujuControllerCharm._controller_config_path(),
-            "/var/snap/jujud/common/controller.conf",
-        )
 
 
 class MockNetwork:

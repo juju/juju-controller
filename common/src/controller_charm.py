@@ -2,6 +2,7 @@
 # Copyright 2021 Canonical Ltd.
 # Licensed under the GPLv3, see LICENSE file for details.
 
+import abc
 import json
 import logging
 import os
@@ -28,7 +29,6 @@ from ops.charm import (
     LeaderElectedEvent,
 )
 from ops.framework import StoredState
-from ops.main import main
 from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus, Relation
 
 import configchangesocket
@@ -38,7 +38,7 @@ from unixsocket import APIError
 logger = logging.getLogger(__name__)
 
 
-class JujuControllerCharm(CharmBase):
+class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
     METRICS_USERNAME_KEY = "metrics-username"
     METRICS_PASSWORD_KEY = "metrics-password"
     DB_BIND_ADDR_KEY = "db-bind-address"
@@ -48,16 +48,16 @@ class JujuControllerCharm(CharmBase):
     _stored = StoredState()
 
     @classmethod
-    def _is_snap(cls) -> bool:
-        """Return True when running inside a snap-based Juju controller."""
-        return os.path.exists("/var/snap/jujud")
-
-    @classmethod
+    @abc.abstractmethod
     def _data_dir(cls) -> str:
         """Return the root data directory for the running controller."""
-        if cls._is_snap():
-            return "/var/snap/jujud/common"
-        return "/var/lib/juju/controller"
+        ...
+
+    @classmethod
+    @abc.abstractmethod
+    def _runtime_config_path(cls) -> str:
+        """Return the path to the controller runtime.conf file."""
+        ...
 
     @classmethod
     def _sockets_dir(cls) -> str:
@@ -643,19 +643,8 @@ class JujuControllerCharm(CharmBase):
         return self._controller_runtime_config("ca-cert")
 
     def _controller_runtime_config(self, key: str):
-        """Read a value (by key) from the runtime.conf file on disk.
-
-        In snap mode the file is read from the current revision symlink;
-        in Kubernetes mode it is read from the controller directory.
-        """
-        if self._is_snap():
-            runtime_conf_path = "/var/snap/jujud/current/runtime.conf"
-        else:
-            runtime_conf_path = os.path.join(
-                self._data_dir(),
-                "runtime.conf",
-            )
-        with open(runtime_conf_path) as runtime_conf_file:
+        """Read a value (by key) from the runtime.conf file on disk."""
+        with open(self._runtime_config_path()) as runtime_conf_file:
             runtime_conf = yaml.safe_load(runtime_conf_file) or {}
             return runtime_conf.get(key)
 
@@ -965,7 +954,3 @@ class DBBindAddressException(Exception):
 
 class BindingPendingException(Exception):
     """Raised when the relation network binding is not yet IP-resolvable."""
-
-
-if __name__ == "__main__":
-    main(JujuControllerCharm)

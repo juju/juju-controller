@@ -5,6 +5,7 @@
 CHARM_NAME=${CHARM_NAME:-juju-controller}
 charmcraft login --export=charmcraft_token \
   --charm="$CHARM_NAME" \
+  --charm="${CHARM_NAME}-k8s" \
   --permission=package-manage-releases \
   --permission=package-manage-revisions \
   --permission=package-view \
