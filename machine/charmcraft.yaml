@@ -84,6 +84,10 @@ parts:
     override-prime: |
       craftctl default
       cp "$CRAFT_PROJECT_DIR/src/charm.py" "$CRAFT_PRIME/src/charm.py"
+      # Local test runs leave bytecode caches next to the shared modules;
+      # the packed payload must not ship them.
+      find "$CRAFT_PRIME/src" -depth -name '__pycache__' -type d -exec rm -rf {} +
+      find "$CRAFT_PRIME/src" -depth -name '*.egg-info' -type d -exec rm -rf {} +
 
 platforms:
   ubuntu@22.04:amd64:
