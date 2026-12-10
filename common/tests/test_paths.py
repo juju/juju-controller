@@ -28,7 +28,7 @@ MACHINE_SNAP_INSTALL_NAMES = {
     "_on_install",
     "_install_jujud_snap",
     "_jujud_installed",
-    "_extract_jujud_bundle",
+    "_extract_jujud_archive",
     "_run_snap",
 }
 
@@ -56,12 +56,12 @@ EXPECTED_PATHS = {
             "tempfile",
             "Path",
             "SnapCommandException",
-            "SnapBundleException",
+            "SnapArchiveException",
             "MachinesControllerCharm",
         },
         "classes": [
             "SnapCommandException",
-            "SnapBundleException",
+            "SnapArchiveException",
             "MachinesControllerCharm",
         ],
     },

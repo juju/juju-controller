@@ -21,8 +21,8 @@ class SnapCommandException(Exception):
     """A snap command failed or could not be executed."""
 
 
-class SnapBundleException(Exception):
-    """The jujud-snap resource bundle does not have the required shape."""
+class SnapArchiveException(Exception):
+    """The jujud-snap resource archive does not have the required shape."""
 
 
 class MachinesControllerCharm(JujuControllerCharm):
@@ -60,9 +60,9 @@ class MachinesControllerCharm(JujuControllerCharm):
         hook that crashed between install and connect is repaired on replay.
         """
         if not self._jujud_installed():
-            bundle_path = self.model.resources.fetch(self.RESOURCE_NAME)
+            archive_path = self.model.resources.fetch(self.RESOURCE_NAME)
             with tempfile.TemporaryDirectory() as extract_dir:
-                members = self._extract_jujud_bundle(bundle_path, Path(extract_dir))
+                members = self._extract_jujud_archive(archive_path, Path(extract_dir))
                 if self.ASSERT_FILE_NAME in members:
                     logger.info("acknowledging the jujud snap assertion")
                     self._run_snap(["snap", "ack", str(members[self.ASSERT_FILE_NAME])])
@@ -98,48 +98,48 @@ class MachinesControllerCharm(JujuControllerCharm):
             f"(exit {result.returncode}): {(result.stderr or result.stdout).strip()}"
         )
 
-    def _extract_jujud_bundle(self, bundle_path, extract_dir: Path) -> dict[str, Path]:
-        """Safely extract the jujud snap and optional assertion from the bundle.
+    def _extract_jujud_archive(self, archive_path, extract_dir: Path) -> dict[str, Path]:
+        """Safely extract the jujud snap and optional assertion from the archive.
 
-        The bundle must be an uncompressed archive holding exactly jujud.snap
+        The archive must be an uncompressed archive holding exactly jujud.snap
         and, optionally, jujud.assert, all regular files. Unexpected, duplicate,
         non-regular, or traversal members are rejected before any data is
         written.
         """
         allowed = (self.SNAP_FILE_NAME, self.ASSERT_FILE_NAME)
         try:
-            bundle_file = tarfile.open(bundle_path, mode="r:")
+            archive_file = tarfile.open(archive_path, mode="r:")
         except tarfile.TarError as exc:
-            raise SnapBundleException(
+            raise SnapArchiveException(
                 f"could not read {self.RESOURCE_NAME} as an uncompressed archive: {exc}"
             ) from exc
-        with bundle_file as bundle:
+        with archive_file as archive:
             members: dict[str, tarfile.TarInfo] = {}
-            for member in bundle:
+            for member in archive:
                 if member.name not in allowed:
-                    raise SnapBundleException(
+                    raise SnapArchiveException(
                         f"{self.RESOURCE_NAME} contains unexpected member {member.name!r}"
                     )
                 if not member.isfile():
-                    raise SnapBundleException(
+                    raise SnapArchiveException(
                         f"{self.RESOURCE_NAME} member {member.name!r} is not a regular file"
                     )
                 if member.name in members:
-                    raise SnapBundleException(
+                    raise SnapArchiveException(
                         f"{self.RESOURCE_NAME} contains duplicate member {member.name!r}"
                     )
                 members[member.name] = member
 
             if self.SNAP_FILE_NAME not in members:
-                raise SnapBundleException(
+                raise SnapArchiveException(
                     f"{self.RESOURCE_NAME} does not contain {self.SNAP_FILE_NAME}"
                 )
 
             extracted: dict[str, Path] = {}
             for name, member in members.items():
-                source = bundle.extractfile(member)
+                source = archive.extractfile(member)
                 if source is None:  # pragma: no cover - members are validated above
-                    raise SnapBundleException(
+                    raise SnapArchiveException(
                         f"{self.RESOURCE_NAME} member {name!r} could not be read"
                     )
                 target = extract_dir / name

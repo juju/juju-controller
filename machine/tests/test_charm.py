@@ -19,7 +19,7 @@ from ops.model import ModelError
 from ops.testing import Harness
 
 import charm
-from charm import SnapBundleException, SnapCommandException
+from charm import SnapArchiveException, SnapCommandException
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -38,22 +38,22 @@ def regular_info(name, content):
     return info, content
 
 
-def build_raw_bundle(entries):
+def build_raw_archive(entries):
     """Return an uncompressed USTAR archive from (TarInfo, content) pairs."""
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as bundle:
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as archive:
         for info, content in entries:
             if content is None:
-                bundle.addfile(info)
+                archive.addfile(info)
             else:
                 info.size = len(content)
-                bundle.addfile(info, io.BytesIO(content))
+                archive.addfile(info, io.BytesIO(content))
     return buffer.getvalue()
 
 
-def build_bundle(members):
+def build_archive(members):
     """Return an uncompressed USTAR archive with the given regular members."""
-    return build_raw_bundle([regular_info(name, content) for name, content in members.items()])
+    return build_raw_archive([regular_info(name, content) for name, content in members.items()])
 
 
 class SnapRunner:
@@ -110,12 +110,12 @@ class TestJujudSnapInstall(unittest.TestCase):
         self.addCleanup(self.harness.cleanup)
         self.harness.begin()
 
-    def fresh_harness(self, bundle_bytes):
+    def fresh_harness(self, archive_bytes):
         """Return a new harness with the given bytes registered as the resource."""
         harness = Harness(charm.MachinesControllerCharm)
         self.addCleanup(harness.cleanup)
         harness.begin()
-        harness.add_resource("jujud-snap", bundle_bytes)
+        harness.add_resource("jujud-snap", archive_bytes)
         return harness
 
     def emit_install_in(self, extract_dir):
@@ -138,8 +138,8 @@ class TestJujudSnapInstall(unittest.TestCase):
             ],
         )
 
-    def test_install_unsigned_bundle(self):
-        self.harness.add_resource("jujud-snap", build_bundle({"jujud.snap": SNAP_BYTES}))
+    def test_install_unsigned_archive(self):
+        self.harness.add_resource("jujud-snap", build_archive({"jujud.snap": SNAP_BYTES}))
 
         self.emit_install_in(self.extract_dir)
 
@@ -155,9 +155,9 @@ class TestJujudSnapInstall(unittest.TestCase):
         self.assertTrue(self.controller_conf.exists())
         self.assertTrue(self.runner.config_existed_at_list)
 
-    def test_install_signed_bundle(self):
+    def test_install_signed_archive(self):
         self.harness.add_resource(
-            "jujud-snap", build_bundle({"jujud.snap": SNAP_BYTES, "jujud.assert": ASSERT_BYTES})
+            "jujud-snap", build_archive({"jujud.snap": SNAP_BYTES, "jujud.assert": ASSERT_BYTES})
         )
 
         self.emit_install_in(self.extract_dir)
@@ -194,28 +194,28 @@ class TestJujudSnapInstall(unittest.TestCase):
         self.assertTrue(self.controller_conf.exists())
         self.assertTrue(self.runner.config_existed_at_list)
 
-    def test_install_rejects_malformed_bundles(self):
-        unexpected = build_raw_bundle([
+    def test_install_rejects_malformed_archives(self):
+        unexpected = build_raw_archive([
             regular_info("jujud.snap", SNAP_BYTES),
             regular_info("extra.txt", b"unexpected"),
         ])
         directory_info = tarfile.TarInfo("jujud")
         directory_info.type = tarfile.DIRTYPE
-        directory = build_raw_bundle([
+        directory = build_raw_archive([
             (directory_info, None),
             regular_info("jujud.snap", SNAP_BYTES),
         ])
         symlink_info = tarfile.TarInfo("jujud.snap")
         symlink_info.type = tarfile.SYMTYPE
         symlink_info.linkname = "/etc"
-        symlink = build_raw_bundle([(symlink_info, None)])
-        duplicate = build_raw_bundle([
+        symlink = build_raw_archive([(symlink_info, None)])
+        duplicate = build_raw_archive([
             regular_info("jujud.snap", SNAP_BYTES),
             regular_info("jujud.snap", SNAP_BYTES),
         ])
-        missing_snap = build_bundle({"jujud.assert": ASSERT_BYTES})
-        traversal = build_bundle({"../jujud.snap": SNAP_BYTES})
-        compressed = gzip.compress(build_bundle({"jujud.snap": SNAP_BYTES}))
+        missing_snap = build_archive({"jujud.assert": ASSERT_BYTES})
+        traversal = build_archive({"../jujud.snap": SNAP_BYTES})
+        compressed = gzip.compress(build_archive({"jujud.snap": SNAP_BYTES}))
         cases = {
             "unexpected member": unexpected,
             "directory member": directory,
@@ -226,15 +226,15 @@ class TestJujudSnapInstall(unittest.TestCase):
             "compressed archive": compressed,
         }
 
-        for name, bundle_bytes in cases.items():
+        for name, archive_bytes in cases.items():
             with self.subTest(case=name):
                 self.runner.calls.clear()
-                harness = self.fresh_harness(bundle_bytes)
+                harness = self.fresh_harness(archive_bytes)
 
-                with self.assertRaises(SnapBundleException):
+                with self.assertRaises(SnapArchiveException):
                     harness.charm.on.install.emit()
 
-                # The malformed bundle is rejected before any snap install work.
+                # The malformed archive is rejected before any snap install work.
                 self.assertEqual(self.runner.subcommands(), ["list"])
 
     def test_install_reports_missing_resource(self):
@@ -244,7 +244,7 @@ class TestJujudSnapInstall(unittest.TestCase):
         self.assertEqual(self.runner.subcommands(), ["list"])
 
     def test_install_reports_missing_snap_executable(self):
-        self.harness.add_resource("jujud-snap", build_bundle({"jujud.snap": SNAP_BYTES}))
+        self.harness.add_resource("jujud-snap", build_archive({"jujud.snap": SNAP_BYTES}))
         self.runner.exec_error = FileNotFoundError(2, "No such file or directory")
 
         with self.assertRaises(SnapCommandException) as caught:
@@ -254,7 +254,7 @@ class TestJujudSnapInstall(unittest.TestCase):
         self.assertIn("snap list", str(caught.exception))
 
     def test_install_reports_missing_snap_executable_at_install(self):
-        self.harness.add_resource("jujud-snap", build_bundle({"jujud.snap": SNAP_BYTES}))
+        self.harness.add_resource("jujud-snap", build_archive({"jujud.snap": SNAP_BYTES}))
 
         def snap_vanishes_after_list(cmd, **_kwargs):
             if cmd[1] == "list":
@@ -280,7 +280,7 @@ class TestJujudSnapInstall(unittest.TestCase):
 
     def test_install_reports_failed_snap_ack(self):
         self.harness.add_resource(
-            "jujud-snap", build_bundle({"jujud.snap": SNAP_BYTES, "jujud.assert": ASSERT_BYTES})
+            "jujud-snap", build_archive({"jujud.snap": SNAP_BYTES, "jujud.assert": ASSERT_BYTES})
         )
         self.runner.failures["ack"] = (1, "error: cannot accept assertions")
 
@@ -292,7 +292,7 @@ class TestJujudSnapInstall(unittest.TestCase):
         self.assertEqual(self.runner.subcommands(), ["list", "ack"])
 
     def test_install_reports_failed_snap_install(self):
-        self.harness.add_resource("jujud-snap", build_bundle({"jujud.snap": SNAP_BYTES}))
+        self.harness.add_resource("jujud-snap", build_archive({"jujud.snap": SNAP_BYTES}))
         self.runner.failures["install"] = (1, "error: cannot perform install")
 
         with self.assertRaises(SnapCommandException) as caught:
@@ -303,7 +303,7 @@ class TestJujudSnapInstall(unittest.TestCase):
         self.assertEqual(self.runner.subcommands(), ["list", "install"])
 
     def test_install_reports_failed_snap_connect(self):
-        self.harness.add_resource("jujud-snap", build_bundle({"jujud.snap": SNAP_BYTES}))
+        self.harness.add_resource("jujud-snap", build_archive({"jujud.snap": SNAP_BYTES}))
         self.runner.failures["connect"] = (2, "error: no matching plug or slot")
 
         with self.assertRaises(SnapCommandException) as caught:
