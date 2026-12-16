@@ -108,44 +108,43 @@ class MachinesControllerCharm(JujuControllerCharm):
         """
         allowed = (self.SNAP_FILE_NAME, self.ASSERT_FILE_NAME)
         try:
-            archive_file = tarfile.open(archive_path, mode="r:")
-        except tarfile.TarError as exc:
+            with tarfile.open(archive_path, mode="r:") as archive:
+                members: dict[str, tarfile.TarInfo] = {}
+                for member in archive:
+                    if member.name not in allowed:
+                        raise SnapArchiveException(
+                            f"{self.RESOURCE_NAME} contains unexpected member {member.name!r}"
+                        )
+                    if not member.isfile():
+                        raise SnapArchiveException(
+                            f"{self.RESOURCE_NAME} member {member.name!r} is not a regular file"
+                        )
+                    if member.name in members:
+                        raise SnapArchiveException(
+                            f"{self.RESOURCE_NAME} contains duplicate member {member.name!r}"
+                        )
+                    members[member.name] = member
+
+                if self.SNAP_FILE_NAME not in members:
+                    raise SnapArchiveException(
+                        f"{self.RESOURCE_NAME} does not contain {self.SNAP_FILE_NAME}"
+                    )
+
+                extracted: dict[str, Path] = {}
+                for name, member in members.items():
+                    source = archive.extractfile(member)
+                    if source is None:  # pragma: no cover - members are validated above
+                        raise SnapArchiveException(
+                            f"{self.RESOURCE_NAME} member {name!r} could not be read"
+                        )
+                    target = extract_dir / name
+                    with open(target, "wb") as target_file:
+                        shutil.copyfileobj(source, target_file)
+                    extracted[name] = target
+        except (tarfile.TarError, EOFError, OSError) as exc:
             raise SnapArchiveException(
-                f"could not read {self.RESOURCE_NAME} as an uncompressed archive: {exc}"
+                f"could not read or extract {self.RESOURCE_NAME} as an uncompressed archive: {exc}"
             ) from exc
-        with archive_file as archive:
-            members: dict[str, tarfile.TarInfo] = {}
-            for member in archive:
-                if member.name not in allowed:
-                    raise SnapArchiveException(
-                        f"{self.RESOURCE_NAME} contains unexpected member {member.name!r}"
-                    )
-                if not member.isfile():
-                    raise SnapArchiveException(
-                        f"{self.RESOURCE_NAME} member {member.name!r} is not a regular file"
-                    )
-                if member.name in members:
-                    raise SnapArchiveException(
-                        f"{self.RESOURCE_NAME} contains duplicate member {member.name!r}"
-                    )
-                members[member.name] = member
-
-            if self.SNAP_FILE_NAME not in members:
-                raise SnapArchiveException(
-                    f"{self.RESOURCE_NAME} does not contain {self.SNAP_FILE_NAME}"
-                )
-
-            extracted: dict[str, Path] = {}
-            for name, member in members.items():
-                source = archive.extractfile(member)
-                if source is None:  # pragma: no cover - members are validated above
-                    raise SnapArchiveException(
-                        f"{self.RESOURCE_NAME} member {name!r} could not be read"
-                    )
-                target = extract_dir / name
-                with open(target, "wb") as target_file:
-                    shutil.copyfileobj(source, target_file)
-                extracted[name] = target
         return extracted
 
     def _run_snap(self, cmd: list[str]) -> None:

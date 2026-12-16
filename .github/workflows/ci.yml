@@ -39,7 +39,7 @@ jobs:
           uv pip install ".[dev]"
 
       - name: Install machines test dependencies
-        working-directory: machines
+        working-directory: machine
         run: uv sync --all-groups
 
       - name: Run tests

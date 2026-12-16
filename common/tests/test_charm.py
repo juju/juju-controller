@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import pathlib
+import tempfile
 import unittest
 from unittest.mock import Mock, mock_open, patch
 
@@ -237,6 +238,25 @@ class TestCharm(unittest.TestCase):
         self.harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
         self.addCleanup(self.harness.cleanup)
         self.harness.begin()
+
+    def test_install_creates_controller_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = pathlib.Path(directory) / "controller"
+            with patch.object(FixedPathControllerCharm, "_data_dir", return_value=str(data_dir)):
+                self.harness.charm.on.install.emit()
+
+            self.assertEqual((data_dir / "controller.conf").read_text(), "")
+
+    def test_install_preserves_existing_controller_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = pathlib.Path(directory) / "controller.conf"
+            content = 'db-bind-addresses:\n  "0": 10.0.0.1\n'
+            config_path.write_text(content)
+
+            with patch.object(FixedPathControllerCharm, "_data_dir", return_value=directory):
+                self.harness.charm.on.install.emit()
+
+            self.assertEqual(config_path.read_text(), content)
 
     def test_start_sets_active_status(self):
         harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)

@@ -26,7 +26,7 @@ Create the machines test virtualenv (it shares the common source and the
 checked-in libraries):
 
 ```
-cd machine
+cd ../machine
 uv sync --all-groups
 ```
 

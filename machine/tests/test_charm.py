@@ -186,6 +186,27 @@ class TestJujudSnapInstall(unittest.TestCase):
         self.assertEqual(self.runner.subcommands(), ["list", "connect", "connect"])
         self.assert_connects()
 
+    def test_replayed_install_preserves_controller_conf_after_connect_failure(self):
+        content = 'db-bind-addresses:\n  "0": 10.0.0.1\n'
+        self.controller_conf.write_text(content)
+        self.harness.add_resource("jujud-snap", build_archive({"jujud.snap": SNAP_BYTES}))
+        self.runner.failures["connect"] = (2, "error: cannot connect plug")
+
+        with self.assertRaises(SnapCommandException):
+            self.harness.charm.on.install.emit()
+
+        self.assertEqual(self.controller_conf.read_text(), content)
+        # The snap was installed before the failed connect; replay reconnects
+        # the plugs without reinstalling it or truncating the configuration.
+        self.runner.list_installed = True
+        self.runner.failures.clear()
+        self.harness.charm.on.install.emit()
+
+        self.assertEqual(self.controller_conf.read_text(), content)
+        self.assertEqual(
+            self.runner.subcommands(), ["list", "install", "connect", "list", "connect", "connect"]
+        )
+
     def test_install_writes_controller_conf_before_snap_work(self):
         self.runner.list_installed = True
 
@@ -236,6 +257,31 @@ class TestJujudSnapInstall(unittest.TestCase):
 
                 # The malformed archive is rejected before any snap install work.
                 self.assertEqual(self.runner.subcommands(), ["list"])
+
+    def test_install_reports_truncated_archive(self):
+        archive = build_archive({"jujud.snap": SNAP_BYTES})[: tarfile.BLOCKSIZE + 5]
+        self.harness.add_resource("jujud-snap", archive)
+
+        with self.assertRaisesRegex(
+            SnapArchiveException, "jujud-snap.*unexpected end of data"
+        ) as caught:
+            self.harness.charm.on.install.emit()
+
+        self.assertIsInstance(caught.exception.__cause__, tarfile.ReadError)
+        self.assertEqual(self.runner.subcommands(), ["list"])
+
+    def test_install_reports_archive_extraction_error(self):
+        self.harness.add_resource("jujud-snap", build_archive({"jujud.snap": SNAP_BYTES}))
+        error = OSError("failed to copy archive member")
+
+        with patch.object(charm.shutil, "copyfileobj", side_effect=error):
+            with self.assertRaisesRegex(
+                SnapArchiveException, "jujud-snap.*failed to copy"
+            ) as caught:
+                self.harness.charm.on.install.emit()
+
+        self.assertIs(caught.exception.__cause__, error)
+        self.assertEqual(self.runner.subcommands(), ["list"])
 
     def test_install_reports_missing_resource(self):
         with self.assertRaises(ModelError):
@@ -316,7 +362,7 @@ class TestJujudSnapInstall(unittest.TestCase):
 
 class TestCharmcraftMetadata(unittest.TestCase):
     def test_machine_descriptor_declares_the_jujud_snap_resource(self):
-        meta = yaml.safe_load((REPO_ROOT / "machines" / "charmcraft.yaml").read_text())
+        meta = yaml.safe_load((REPO_ROOT / "machine" / "charmcraft.yaml").read_text())
 
         self.assertEqual(set(meta["resources"]), {"jujud-snap"})
         self.assertEqual(meta["resources"]["jujud-snap"]["type"], "file")
