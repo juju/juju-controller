@@ -22,6 +22,7 @@ from charms.tempo_coordinator_k8s.v0.tracing import (
 )
 from ops.model import (
     ActiveStatus,
+    Application,
     BlockedStatus,
     MaintenanceStatus,
     Model,
@@ -30,7 +31,12 @@ from ops.model import (
 )
 from ops.testing import Harness
 
-from controller_charm import AgentConfException, HAContractException, JujuControllerCharm
+from controller_charm import (
+    AgentConfException,
+    HABootstrapInfoException,
+    HAContractException,
+    JujuControllerCharm,
+)
 from controlsocket import APIError
 from unixsocket import ConnectionError as SocketConnectionError
 
@@ -167,6 +173,18 @@ options:
     type: string
 """
 
+# Fixture response for the bootstrap-info export operation
+# (A2 wire contract); sentinel private values, in-memory only.
+HA_EXPORT_INFO = {
+    "controller_uuid": "sentinel-export-controller-uuid",
+    "controller_model_uuid": "sentinel-export-model-uuid",
+    "api_port": 17070,
+    "ca_cert": "sentinel-export-ca-cert",
+    "ca_private_key": "sentinel-export-ca-private-key",
+    "controller_cert": "sentinel-export-controller-cert",
+    "controller_private_key": "sentinel-export-controller-private-key",
+}
+
 
 class FixedPathControllerCharm(JujuControllerCharm):
     """Test charm with the controller paths of the Kubernetes artifact fixed."""
@@ -242,6 +260,15 @@ class TestCharm(unittest.TestCase):
             patcher = patch(f"controlsocket.ControlSocketClient.{method}")
             patcher.start()
             self.addCleanup(patcher.stop)
+        patcher = patch(
+            "controlsocket.ControlSocketClient.get_controller_bootstrap_info",
+            return_value=HA_EXPORT_INFO,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch("controlsocket.ControlSocketClient.ensure_controller_node")
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
         self.addCleanup(self.harness.cleanup)
         self.harness.begin()
@@ -2897,7 +2924,7 @@ JOIN_RECORD = {
 
 
 class TestHABootstrapInfoContract(unittest.TestCase):
-    """JUJU-10422 helper-level tests for the HA bootstrap-info contract."""
+    """Helper-level tests for the HA bootstrap-info contract."""
 
     def setUp(self):
         for method in (
@@ -3139,3 +3166,277 @@ class TestHABootstrapInfoContract(unittest.TestCase):
             shared.id,
         )
         self.assertEqual(self.charm._ha_owner_secret(join_label).get_info().id, join.id)
+
+
+class TestHABootstrapInfoReconciliation(unittest.TestCase):
+    """Leader reconciliation sequencing tests."""
+
+    def setUp(self):
+        for method in (
+            "set_charm_tracing_config",
+            "set_workload_tracing_config",
+            "set_loki_endpoint",
+        ):
+            patcher = patch(f"controlsocket.ControlSocketClient.{method}")
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        export_patcher = patch(
+            "controlsocket.ControlSocketClient.get_controller_bootstrap_info",
+            return_value=HA_EXPORT_INFO,
+        )
+        self.mock_export = export_patcher.start()
+        self.addCleanup(export_patcher.stop)
+        admission_patcher = patch("controlsocket.ControlSocketClient.ensure_controller_node")
+        self.mock_admission = admission_patcher.start()
+        self.addCleanup(admission_patcher.stop)
+        agent_id_patcher = patch(
+            "configchangesocket.ConfigChangeSocketClient.get_controller_agent_id",
+            return_value="1",
+        )
+        agent_id_patcher.start()
+        self.addCleanup(agent_id_patcher.stop)
+        reload_patcher = patch("configchangesocket.ConfigChangeSocketClient.reload_config")
+        reload_patcher.start()
+        self.addCleanup(reload_patcher.stop)
+        open_patcher = patch("builtins.open", mock_open(read_data=agent_conf))
+        open_patcher.start()
+        self.addCleanup(open_patcher.stop)
+
+        self.harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
+        self.addCleanup(self.harness.cleanup)
+        self.harness.begin()
+        self.charm = self.harness.charm
+
+    def _relation(self, units=()):
+        relation_id = self.harness.add_relation("dbcluster", APP_NAME)
+        for unit in units:
+            self.harness.add_relation_unit(relation_id, unit)
+        return self.harness.model.get_relation("dbcluster", relation_id)
+
+    def _join_secret_content(self, unit_number):
+        label = self.charm._ha_join_secret_label(f"{APP_NAME}/{unit_number}")
+        return self.charm._ha_owner_secret(label).get_content()
+
+    def test_bootstrap_leader_export_creates_secret_and_publishes_selection(self):
+        self.harness.set_leader(True)
+        relation = self._relation()
+
+        self.charm._reconcile_leader_ha_bootstrap_info(relation)
+
+        self.mock_export.assert_called_once_with()
+        secret = self.charm._ha_owner_secret(self.charm._ha_shared_secret_label())
+        content = secret.get_content()
+        self.assertEqual(
+            set(content),
+            {
+                "bootstrap-info-generation",
+                "controller-uuid",
+                "controller-model-uuid",
+                "ca-cert",
+                "ca-private-key",
+                "controller-cert",
+                "controller-private-key",
+            },
+        )
+        self.assertEqual(content["ca-private-key"], "sentinel-export-ca-private-key")
+        self.assertTrue(content["bootstrap-info-generation"])
+
+        app_data = relation.data[self.charm.app]
+        self.assertEqual(app_data[self.charm.HA_BOOTSTRAP_INFO_SECRET_KEY], secret.get_info().id)
+        self.assertEqual(
+            app_data[self.charm.HA_BOOTSTRAP_INFO_GENERATION_KEY],
+            content["bootstrap-info-generation"],
+        )
+        self.assertEqual(app_data[self.charm.HA_RUNTIME_API_PORT_KEY], "17070")
+        # controller/0 never gains a join secret, and no record is written
+        # when there is no join candidate.
+        with self.assertRaises(SecretNotFoundError):
+            self.charm._ha_owner_secret(self.charm._ha_join_secret_label(f"{APP_NAME}/0"))
+        self.assertNotIn(self.charm.HA_JOIN_RECORDS_KEY, app_data)
+        self.mock_admission.assert_not_called()
+
+    def test_leader_elected_without_s3_still_reconciles(self):
+        relation = self._relation()
+        with (
+            patch("ops.model.Model.get_binding", return_value=MockBinding(["192.168.1.17"])),
+            patch("builtins.open", new_callable=mock_open, read_data=agent_conf),
+        ):
+            self.harness.set_leader(True)
+
+        self.mock_export.assert_called_once_with()
+        app_data = relation.data[self.charm.app]
+        self.assertIn(self.charm.HA_BOOTSTRAP_INFO_SECRET_KEY, app_data)
+        self.assertIn(self.charm.HA_BOOTSTRAP_INFO_GENERATION_KEY, app_data)
+        self.assertIn(self.charm.HA_RUNTIME_API_PORT_KEY, app_data)
+
+    def test_first_joining_peer_secret_precedes_admission_and_record(self):
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+        calls = []
+        records_at_admission = {}
+
+        def admission_spy(controller_id, password):
+            calls.append("admit")
+            app_data = relation.data[self.charm.app]
+            records_at_admission["raw"] = app_data.get(self.charm.HA_JOIN_RECORDS_KEY)
+            self.assertEqual(controller_id, "1")
+
+        self.mock_admission.side_effect = admission_spy
+
+        original_add_secret = type(self.charm.app).add_secret
+
+        def add_secret_spy(owner, content, *, label=None):
+            calls.append(("create", label))
+            return original_add_secret(owner, content, label=label)
+
+        with patch.object(Application, "add_secret", add_secret_spy):
+            self.charm._reconcile_leader_ha_bootstrap_info(relation)
+
+        # The secret is created strictly before the admission call, and the
+        # record is published strictly after it.
+        self.assertEqual(calls[0], ("create", "controller-ha-v1-bootstrap-info"))
+        self.assertEqual(calls[1], ("create", "controller-ha-v1-join-controller-1"))
+        self.assertEqual(calls[2], "admit")
+        self.assertEqual(len(calls), 3)
+
+        join_content = self._join_secret_content(1)
+        self.mock_admission.assert_called_once()
+        self.assertEqual(self.mock_admission.call_args.args[0], "1")
+        # The admission credential must be exactly the join secret's password.
+        self.assertEqual(
+            self.mock_admission.call_args.args[1],
+            join_content["controller-node-password"],
+        )
+        self.assertNotIn(f"{APP_NAME}/1", records_at_admission["raw"] or "{}")
+
+        records = self.charm._ha_parse_join_records(
+            relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY]
+        )
+        record = records[f"{APP_NAME}/1"]
+        self.assertEqual(record["phase"], "admitted")
+        self.assertEqual(record["controller-id"], "1")
+        self.assertEqual(record["join-generation"], join_content["join-generation"])
+        self.assertEqual(
+            record["bootstrap-info-generation"],
+            join_content["bootstrap-info-generation"],
+        )
+
+    def test_replay_reuses_secret_and_generations(self):
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+        add_secret_calls = []
+        original_add_secret = type(self.charm.app).add_secret
+
+        def add_secret_spy(owner, content, *, label=None):
+            add_secret_calls.append(label)
+            return original_add_secret(owner, content, label=label)
+
+        with patch.object(Application, "add_secret", add_secret_spy):
+            self.charm._reconcile_leader_ha_bootstrap_info(relation)
+            first_join_content = self._join_secret_content(1)
+            first_records = relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY]
+            with patch.object(Secret, "set_content", autospec=True) as mock_set_content:
+                self.charm._reconcile_leader_ha_bootstrap_info(relation)
+            mock_set_content.assert_not_called()
+
+        self.assertEqual(
+            add_secret_calls,
+            ["controller-ha-v1-bootstrap-info", "controller-ha-v1-join-controller-1"],
+        )
+        self.assertEqual(self._join_secret_content(1), first_join_content)
+        self.assertEqual(
+            relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY], first_records
+        )
+
+    def test_admission_conflict_fails_redacted_and_preserves_secret(self):
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+        self.mock_admission.side_effect = APIError(
+            {"error": "sentinel-error-body"}, 409, "Conflict", "sentinel-error-message"
+        )
+
+        with self.assertRaises(HABootstrapInfoException) as cm:
+            self.charm._reconcile_leader_ha_bootstrap_info(relation)
+
+        self.assertEqual(str(cm.exception), "controller node credential conflict for controller 1")
+        self.assertIsNone(cm.exception.__cause__)
+        for private_value in HA_EXPORT_INFO.values():
+            if isinstance(private_value, str):
+                self.assertNotIn(private_value, str(cm.exception))
+        join_content = self._join_secret_content(1)
+        self.assertTrue(join_content["controller-node-password"])
+        self.assertNotIn(self.charm.HA_JOIN_RECORDS_KEY, relation.data[self.charm.app])
+
+    def test_export_socket_absent_fails_redacted_without_mutation(self):
+        self.harness.set_leader(True)
+        relation = self._relation()
+        self.mock_export.side_effect = SocketConnectionError("sentinel-socket-error")
+
+        with self.assertRaises(HABootstrapInfoException) as cm:
+            self.charm._reconcile_leader_ha_bootstrap_info(relation)
+
+        self.assertIn("local control socket unavailable", str(cm.exception))
+        self.assertIsNone(cm.exception.__cause__)
+        self.assertNotIn("sentinel-socket-error", str(cm.exception))
+        with self.assertRaises(SecretNotFoundError):
+            self.charm._ha_owner_secret(self.charm._ha_shared_secret_label())
+        self.assertEqual(relation.data[self.charm.app], {})
+        self.mock_admission.assert_not_called()
+
+    def test_admission_socket_absent_fails_redacted_and_keeps_secret(self):
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+        self.mock_admission.side_effect = SocketConnectionError("sentinel-socket-error")
+
+        with self.assertRaises(HABootstrapInfoException) as cm:
+            self.charm._reconcile_leader_ha_bootstrap_info(relation)
+
+        self.assertIn("local control socket unavailable", str(cm.exception))
+        join_content = self._join_secret_content(1)
+        self.assertTrue(join_content["controller-node-password"])
+        self.assertNotIn(self.charm.HA_JOIN_RECORDS_KEY, relation.data[self.charm.app])
+
+    def test_kubernetes_environment_is_noop(self):
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+        for value in ("/tmp/pebble.sock", ""):
+            with self.subTest(pebble_socket=value):
+                with patch.dict(os.environ, {"PEBBLE_SOCKET": value}):
+                    self.charm._reconcile_leader_ha_bootstrap_info(relation)
+        self.mock_export.assert_not_called()
+        self.mock_admission.assert_not_called()
+        with self.assertRaises(SecretNotFoundError):
+            self.charm._ha_owner_secret(self.charm._ha_shared_secret_label())
+        self.assertEqual(relation.data[self.charm.app], {})
+
+    def test_completed_acknowledgement_prevents_second_admission(self):
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+        relation_id = next(iter(int(k) for k in [relation.id]))
+        self.charm._reconcile_leader_ha_bootstrap_info(relation)
+
+        join_content = self._join_secret_content(1)
+        ack = {
+            "phase": "runtime-staged",
+            "bootstrap-info-generation": join_content["bootstrap-info-generation"],
+            "join-generation": join_content["join-generation"],
+        }
+        before_records = relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY]
+        self.harness.update_relation_data(
+            relation_id, f"{APP_NAME}/1", {"ha-runtime-info": json.dumps(ack)}
+        )
+
+        self.mock_admission.reset_mock()
+        self.charm._reconcile_leader_ha_bootstrap_info(relation)
+        self.mock_admission.assert_not_called()
+        self.assertEqual(
+            relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY], before_records
+        )
+
+    def test_non_leader_is_noop(self):
+        relation = self._relation([f"{APP_NAME}/1"])
+        self.charm._reconcile_leader_ha_bootstrap_info(relation)
+        self.mock_export.assert_not_called()
+        self.assertEqual(relation.data[self.charm.app], {})
+        with self.assertRaises(SecretNotFoundError):
+            self.charm._ha_owner_secret(self.charm._ha_shared_secret_label())

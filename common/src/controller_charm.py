@@ -29,11 +29,11 @@ from ops.charm import (
     LeaderElectedEvent,
 )
 from ops.framework import StoredState
-from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus, Relation
+from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus, Relation, SecretNotFoundError
 
 import configchangesocket
 import controlsocket
-from unixsocket import APIError
+from unixsocket import APIError, ConnectionError
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
     ALL_BIND_ADDRS_KEY = "db-bind-addresses"
     AGENT_ID_KEY = "agent-id"
 
-    # HA bootstrap-info coordination keys (JUJU-10422). Application data
+    # HA bootstrap-info coordination keys. Application data
     # on the dbcluster peer relation:
     HA_BOOTSTRAP_INFO_SECRET_KEY = "ha-bootstrap-info-secret"
     HA_BOOTSTRAP_INFO_GENERATION_KEY = "ha-bootstrap-info-generation"
@@ -270,6 +270,11 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         self.unit.status = ActiveStatus()
 
     def _on_leader_elected(self, _event: LeaderElectedEvent):
+        # Bootstrap-info recovery must run on every leadership change,
+        # independently of the optional S3 branch below.
+        for relation in self.model.relations["dbcluster"]:
+            self._reconcile_leader_ha_bootstrap_info(relation)
+
         self._update_charm_tracing_config()
         self._update_workload_tracing_config()
         self._reconcile_loki_endpoint()
@@ -515,6 +520,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
     def _on_dbcluster_relation_changed(self, event):
         relation = event.relation
         self._update_bind_addresses(relation)
+        self._reconcile_leader_ha_bootstrap_info(relation)
 
     def _on_dbcluster_relation_departed(self, event):
         # A departing unit receives this event once for each remaining peer.
@@ -529,7 +535,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
             self._update_bind_addresses(relation)
 
     # ------------------------------------------------------------------
-    # HA bootstrap-info contract helpers (JUJU-10422).
+    # HA bootstrap-info contract helpers.
     #
     # These helpers are the single source of truth for the secret and
     # relation-data contract used by the scale-out reconciliation. They
@@ -697,6 +703,211 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         destroy the deterministic owner label used for leader recovery.
         """
         return self.model.get_secret(id=reference)
+
+    # ------------------------------------------------------------------
+    # HA bootstrap-info leader reconciliation. The machine
+    # charm leader is the sole coordinator of shared bootstrap info and
+    # immutable per-unit join identities; the secret always precedes
+    # the admission call, and a failed admission never rotates a
+    # credential or creates a secret revision.
+    # ------------------------------------------------------------------
+
+    # Mapping of the A2 control-socket export field names to the shared
+    # secret payload field names.
+    _HA_EXPORT_TO_SHARED_KEY = {
+        "controller_uuid": "controller-uuid",
+        "controller_model_uuid": "controller-model-uuid",
+        "ca_cert": "ca-cert",
+        "ca_private_key": "ca-private-key",
+        "controller_cert": "controller-cert",
+        "controller_private_key": "controller-private-key",
+    }
+
+    def _reconcile_leader_ha_bootstrap_info(self, relation):
+        """Reconcile shared bootstrap info and join identities as leader.
+
+        Returns immediately on Kubernetes (Pebble environment), for
+        non-leaders, and when no usable dbcluster relation exists; those
+        are ordinary ordering gaps, not errors. Real failures raise a
+        redacted HABootstrapInfoException so the hook fails with an
+        actionable message; Juju's hook retry is the convergence
+        mechanism, so no event is deferred and no private retry loop
+        exists.
+        """
+        if "PEBBLE_SOCKET" in os.environ:
+            return
+        if not self.unit.is_leader() or relation is None:
+            return
+
+        payload, api_port = self._ha_export_shared_values()
+        bootstrap_generation = self._reconcile_shared_bootstrap_secret(relation, payload, api_port)
+        self._reconcile_join_records(relation, bootstrap_generation)
+
+    def _ha_export_shared_values(self):
+        """Export and validate the stable shared bootstrap-info values.
+
+        Returns the six shared payload values and the API port, using
+        only the local control socket's export operation and the B2
+        strict validators.
+        """
+        try:
+            exported = self._control_socket.get_controller_bootstrap_info()
+        except APIError:
+            raise HABootstrapInfoException(
+                "controller bootstrap info export failed: control socket rejected the request"
+            ) from None
+        except ConnectionError:
+            raise HABootstrapInfoException(
+                "controller bootstrap info export failed: local control socket unavailable"
+            ) from None
+
+        if not isinstance(exported, dict) or set(exported) != set(
+            self._HA_EXPORT_TO_SHARED_KEY
+        ) | {"api_port"}:
+            raise HABootstrapInfoException(
+                "controller bootstrap info export has an invalid schema"
+            )
+        payload = {
+            shared_key: exported[export_key]
+            for export_key, shared_key in self._HA_EXPORT_TO_SHARED_KEY.items()
+        }
+        self._ha_require_exact_fields(
+            payload,
+            self.HA_SHARED_PAYLOAD_KEYS - {"bootstrap-info-generation"},
+            "exported bootstrap info",
+        )
+        api_port = exported["api_port"]
+        if isinstance(api_port, bool) or not isinstance(api_port, int):
+            raise HABootstrapInfoException(
+                "controller bootstrap info export has an invalid API port type"
+            )
+        if not 1 <= api_port <= 65535:
+            raise HABootstrapInfoException(
+                "controller bootstrap info export has an API port outside the TCP range"
+            )
+        return payload, api_port
+
+    def _reconcile_shared_bootstrap_secret(self, relation, exported_payload, api_port):
+        """Create or validate the shared secret; publish the selection."""
+        label = self._ha_shared_secret_label()
+        try:
+            secret = self._ha_owner_secret(label)
+        except SecretNotFoundError:
+            generation = self._ha_generate_generation_id()
+            content = dict(exported_payload, **{"bootstrap-info-generation": generation})
+            self._ha_validate_shared_payload(content)
+            secret = self._ha_create_owner_secret(label, content)
+        else:
+            content = secret.get_content()
+            self._ha_validate_shared_payload(content)
+            stable = {
+                key: value for key, value in content.items() if key != "bootstrap-info-generation"
+            }
+            if stable != exported_payload:
+                raise HABootstrapInfoException(
+                    "shared bootstrap-info secret conflicts with exported controller state"
+                )
+            generation = content["bootstrap-info-generation"]
+
+        relation.data[self.app].update({
+            self.HA_BOOTSTRAP_INFO_SECRET_KEY: self._ha_secret_reference(secret),
+            self.HA_BOOTSTRAP_INFO_GENERATION_KEY: generation,
+            self.HA_RUNTIME_API_PORT_KEY: str(api_port),
+        })
+        return generation
+
+    def _reconcile_join_records(self, relation, bootstrap_generation):
+        """Ensure each live join candidate has secret, admission, record."""
+        app_data = relation.data[self.app]
+        raw = app_data.get(self.HA_JOIN_RECORDS_KEY)
+        records = self._ha_parse_join_records(raw) if raw is not None else {}
+
+        candidates = sorted(relation.units | {self.unit}, key=lambda unit: unit.name)
+        dirty = False
+        for unit in candidates:
+            unit_name = unit.name
+            controller_id = self._ha_controller_id(unit_name)
+            # The bootstrap identity keeps its bootstrap-local configuration
+            # and never gains a machine join secret.
+            if controller_id == "0":
+                continue
+
+            label = self._ha_join_secret_label(unit_name)
+            try:
+                secret = self._ha_owner_secret(label)
+            except SecretNotFoundError:
+                content = {
+                    "join-generation": self._ha_generate_generation_id(),
+                    "unit-name": unit_name,
+                    "controller-id": controller_id,
+                    "controller-node-password": self._ha_generate_password(),
+                    "bootstrap-info-generation": bootstrap_generation,
+                }
+                self._ha_validate_join_payload(
+                    content,
+                    unit_name=unit_name,
+                    controller_id=controller_id,
+                    bootstrap_info_generation=bootstrap_generation,
+                )
+                secret = self._ha_create_owner_secret(label, content)
+            else:
+                content = secret.get_content()
+                self._ha_validate_join_payload(
+                    content,
+                    unit_name=unit_name,
+                    controller_id=controller_id,
+                    bootstrap_info_generation=bootstrap_generation,
+                )
+
+            record = {
+                "controller-id": controller_id,
+                "join-secret": self._ha_secret_reference(secret),
+                "join-generation": content["join-generation"],
+                "bootstrap-info-generation": bootstrap_generation,
+                "phase": self.HA_PHASE_ADMITTED,
+            }
+
+            # A completed local runtime staging for this exact selection
+            # means the unit is healthy: do not admit again and do not
+            # rewrite its record.
+            databag = relation.data[self.unit if unit is self.unit else unit]
+            ack = self._ha_parse_runtime_ack(databag.get(self.HA_RUNTIME_INFO_KEY))
+            if self._ha_ack_matches_selection(ack, record):
+                continue
+
+            self._ha_ensure_admission(controller_id, content["controller-node-password"])
+            records[unit_name] = record
+            dirty = True
+
+        if dirty:
+            app_data[self.HA_JOIN_RECORDS_KEY] = self._ha_serialise_join_records(records)
+
+    def _ha_ensure_admission(self, controller_id, password):
+        """Send the idempotent controller-node admission request."""
+        try:
+            self._control_socket.ensure_controller_node(controller_id, password)
+        except APIError as exc:
+            if exc.code == 409:
+                raise HABootstrapInfoException(
+                    f"controller node credential conflict for controller {controller_id}"
+                ) from None
+            raise HABootstrapInfoException(
+                f"controller node admission failed for controller {controller_id}"
+            ) from None
+        except ConnectionError:
+            raise HABootstrapInfoException(
+                "controller node admission failed: local control socket unavailable"
+            ) from None
+
+    @staticmethod
+    def _ha_secret_reference(secret) -> str:
+        """Return the owner-visible reference/URI of an owned secret.
+
+        Secrets freshly created via add_secret carry their id; secrets
+        recovered by label do not expose it directly, so fall back to
+        their owner metadata.
+        """
+        return secret.id if secret.id is not None else secret.get_info().id
 
     def _on_tracing_relation_changed(self, event):
         if not self.charm_tracing_requirer.is_ready(event.relation):
@@ -1164,6 +1375,14 @@ class HAContractException(Exception):
 
     The message identifies the record or field class only; it must never
     include a private value from the rejected record.
+    """
+
+
+class HABootstrapInfoException(Exception):
+    """A redacted, actionable HA bootstrap-info reconciliation failure.
+
+    The message names the failed operation or record only; it never
+    carries a private value, an exception body, or a chained traceback.
     """
 
 
