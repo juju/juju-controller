@@ -112,3 +112,35 @@ class ControlSocketClient(unixsocket.SocketClient):
             path="/loki-endpoint",
         )
         logger.debug("result of remove_loki_endpoint request: %r", resp)
+
+    def get_controller_bootstrap_info(self):
+        """Fetch the stable controller bootstrap information.
+
+        The response contains the controller's private key material, so
+        neither the response nor any part of it is logged, including at
+        debug level. The decoded mapping is returned unchanged; payload
+        validation belongs to the reconciliation layer.
+        """
+        return self.json_request(
+            method="GET",
+            path="/controller-bootstrap-info",
+        )
+
+    def ensure_controller_node(self, controller_id: str, password: str):
+        """Ensure this controller node exists with the given credential.
+
+        Posts the controller-node credential to the admission endpoint.
+        The request body carries a plaintext password over the local
+        protected Unix socket only; neither the request body nor the
+        response is logged. A differing existing password hash reaches
+        the caller as an APIError with code 409 and must never be
+        converted to success or trigger credential replacement.
+        """
+        self.json_request(
+            method="POST",
+            path="/controller-node-admission",
+            body={
+                "controller_id": controller_id,
+                "controller_node_password": password,
+            },
+        )

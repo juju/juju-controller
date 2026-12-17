@@ -3,9 +3,11 @@
 # Licensed under the GPLv3, see LICENSE file for details.
 
 import io
+import logging
 import unittest
 import urllib.error
 
+import controlsocket
 from configchangesocket import ConfigChangeSocketClient
 from controlsocket import ControlSocketClient
 from unixsocket import APIError, ConnectionError
@@ -361,6 +363,144 @@ class TestClass(unittest.TestCase):
         with self.assertRaisesRegex(ConnectionError, "could not connect to socket"):
             control_socket.add_metrics_user("juju-metrics-r0", "passwd")
 
+    def test_get_controller_bootstrap_info_success(self):
+        mock_opener = MockOpener(self)
+        control_socket = ControlSocketClient("fake_socket_path", opener=mock_opener)
+
+        mock_opener.expect(
+            url="http://localhost/controller-bootstrap-info",
+            method="GET",
+            body=None,
+            response=MockResponse(
+                headers=MockHeaders(content_type="application/json"),
+                body=(
+                    r'{"controller_uuid": "c7d6f6b1-d4d2-4f28-b9a7-63fbfae2a05b", '
+                    r'"controller_model_uuid": "e6a9e6c6-1f36-4be4-8db6-1a3e9d3a83ef", '
+                    r'"api_port": 17070, '
+                    r'"ca_cert": "sentinel-ca-cert", '
+                    r'"ca_private_key": "sentinel-ca-private-key", '
+                    r'"controller_cert": "sentinel-controller-cert", '
+                    r'"controller_private_key": "sentinel-controller-private-key"}'
+                ),
+            ),
+        )
+
+        info = control_socket.get_controller_bootstrap_info()
+
+        self.assertEqual(
+            set(info),
+            {
+                "controller_uuid",
+                "controller_model_uuid",
+                "api_port",
+                "ca_cert",
+                "ca_private_key",
+                "controller_cert",
+                "controller_private_key",
+            },
+        )
+        self.assertEqual(info["controller_uuid"], "c7d6f6b1-d4d2-4f28-b9a7-63fbfae2a05b")
+        self.assertEqual(info["controller_model_uuid"], "e6a9e6c6-1f36-4be4-8db6-1a3e9d3a83ef")
+        self.assertEqual(info["api_port"], 17070)
+        self.assertEqual(info["ca_cert"], "sentinel-ca-cert")
+        self.assertEqual(info["ca_private_key"], "sentinel-ca-private-key")
+        self.assertEqual(info["controller_cert"], "sentinel-controller-cert")
+        self.assertEqual(info["controller_private_key"], "sentinel-controller-private-key")
+
+    def test_ensure_controller_node_success(self):
+        mock_opener = MockOpener(self)
+        control_socket = ControlSocketClient("fake_socket_path", opener=mock_opener)
+
+        mock_opener.expect(
+            url="http://localhost/controller-node-admission",
+            method="POST",
+            body=r'{"controller_id": "1", "controller_node_password": "sentinel-password"}',
+            response=MockResponse(
+                headers=MockHeaders(content_type="application/json"),
+                body=r'{"message":"admitted controller node 1"}',
+            ),
+        )
+
+        self.assertIsNone(control_socket.ensure_controller_node("1", "sentinel-password"))
+
+    def test_ensure_controller_node_conflict(self):
+        mock_opener = MockOpener(self)
+        control_socket = ControlSocketClient("fake_socket_path", opener=mock_opener)
+
+        mock_opener.expect(
+            url="http://localhost/controller-node-admission",
+            method="POST",
+            body=r'{"controller_id": "1", "controller_node_password": "sentinel-password"}',
+            error=urllib.error.HTTPError(
+                url="http://localhost/controller-node-admission",
+                code=409,
+                msg="",
+                hdrs=None,
+                fp=io.BytesIO(rb'{"error":"controller node password hash mismatch"}'),
+            ),
+        )
+
+        with self.assertRaises(APIError) as cm:
+            control_socket.ensure_controller_node("1", "sentinel-password")
+        self.assertEqual(cm.exception.code, 409)
+        self.assertEqual(cm.exception.message, "controller node password hash mismatch")
+        self.assertEqual(cm.exception.body, {"error": "controller node password hash mismatch"})
+
+    def test_ha_operations_do_not_log_private_values(self):
+        mock_opener = MockOpener(self)
+        control_socket = ControlSocketClient("fake_socket_path", opener=mock_opener)
+        private_values = [
+            "sentinel-password",
+            "sentinel-ca-private-key",
+            "sentinel-controller-private-key",
+        ]
+
+        captured: list = []
+        handler = RecordingHandler(captured)
+        controlsocket.logger.addHandler(handler)
+        original_level = controlsocket.logger.level
+        controlsocket.logger.setLevel(logging.DEBUG)
+        try:
+            mock_opener.expect(
+                url="http://localhost/controller-bootstrap-info",
+                method="GET",
+                body=None,
+                response=MockResponse(
+                    headers=MockHeaders(content_type="application/json"),
+                    body=(
+                        r'{"controller_uuid": "sentinel-controller-uuid", '
+                        r'"controller_model_uuid": "sentinel-model-uuid", '
+                        r'"api_port": 17070, '
+                        r'"ca_cert": "sentinel-ca-cert", '
+                        r'"ca_private_key": "sentinel-ca-private-key", '
+                        r'"controller_cert": "sentinel-controller-cert", '
+                        r'"controller_private_key": "sentinel-controller-private-key"}'
+                    ),
+                ),
+            )
+            control_socket.get_controller_bootstrap_info()
+
+            mock_opener.expect(
+                url="http://localhost/controller-node-admission",
+                method="POST",
+                body=r'{"controller_id": "1", "controller_node_password": "sentinel-password"}',
+                response=MockResponse(
+                    headers=MockHeaders(content_type="application/json"),
+                    body=r'{"message":"admitted controller node 1"}',
+                ),
+            )
+            control_socket.ensure_controller_node("1", "sentinel-password")
+        finally:
+            controlsocket.logger.setLevel(original_level)
+            controlsocket.logger.removeHandler(handler)
+
+        for message in captured:
+            for private_value in private_values:
+                self.assertNotIn(
+                    private_value, message, "a private value appeared in client log records"
+                )
+        self.assertEqual(captured, [], "client emitted log records during private operations")
+
     def test_get_controller_agent_id(self):
         mock_opener = MockOpener(self)
         config_reload_socket = ConfigChangeSocketClient("fake_socket_path", opener=mock_opener)
@@ -436,3 +576,14 @@ class MockHeaders:
 
     def get_params(self):
         return self.params
+
+
+class RecordingHandler(logging.Handler):
+    """Capture formatted log records so tests can assert redaction."""
+
+    def __init__(self, messages: list):
+        super().__init__()
+        self.messages = messages
+
+    def emit(self, record):
+        self.messages.append(self.format(record))
