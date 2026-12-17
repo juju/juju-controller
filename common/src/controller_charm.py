@@ -133,13 +133,15 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         # the controller API in the Prometheus scrape config provided to related
         # Prometheus charms.
         self.framework.observe(
-            self.on.metrics_endpoint_relation_created, self._on_metrics_endpoint_relation_created
+            self.on.metrics_endpoint_relation_created,
+            self._on_metrics_endpoint_relation_created,
         )
         self.framework.observe(
             self.on.metrics_endpoint_relation_changed, self._on_metrics_reconcile
         )
         self.framework.observe(
-            self.on.metrics_endpoint_relation_broken, self._on_metrics_endpoint_relation_broken
+            self.on.metrics_endpoint_relation_broken,
+            self._on_metrics_endpoint_relation_broken,
         )
 
         self.framework.observe(
@@ -161,10 +163,12 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         # endpoint information in the charm's stored state, and to apply it to
         # the charm configuration when it changes.
         self.framework.observe(
-            self.charm_tracing_requirer.on.endpoint_changed, self._on_tracing_relation_changed
+            self.charm_tracing_requirer.on.endpoint_changed,
+            self._on_tracing_relation_changed,
         )
         self.framework.observe(
-            self.charm_tracing_requirer.on.endpoint_removed, self._on_tracing_relation_removed
+            self.charm_tracing_requirer.on.endpoint_removed,
+            self._on_tracing_relation_removed,
         )
         self.framework.observe(
             self.charm_certificate_transfer.on.certificate_set_updated,
@@ -222,7 +226,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         """Ensure that the controller configuration file exists."""
         file_path = self._controller_config_path()
         Path(file_path).parent.mkdir(parents=True, exist_ok=True)
-        open(file_path, "w+").close()
+        open(file_path, "a").close()
 
     def _on_start(self, _):
         self.unit.status = ActiveStatus()
@@ -383,7 +387,8 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
             self._metrics_endpoint.set_scrape_job_spec()
         except ValueError as e:
             logger.warning(
-                "metrics-endpoint binding not IP-resolvable yet (unit); will retry: %s", e
+                "metrics-endpoint binding not IP-resolvable yet (unit); will retry: %s",
+                e,
             )
             raise BindingPendingException() from e
 
@@ -689,7 +694,9 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         certificates = certificate_transfer.get_all_certificates()
         return "\n".join(sorted(certificates)) if certificates else None
 
-    def _current_charm_tracing_config(self) -> tuple[str | None, str | None, str | None]:
+    def _current_charm_tracing_config(
+        self,
+    ) -> tuple[str | None, str | None, str | None]:
         return self._current_tracing_config(
             tracing_requirer=self.charm_tracing_requirer,
             certificate_transfer=self.charm_certificate_transfer,

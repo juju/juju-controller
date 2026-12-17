@@ -31,16 +31,20 @@ die() {
   exit 1
 }
 
-# Compare one section of an extracted archive file with one section of an
+# Compare one section of a packed archive member with one section of an
 # expected file, rendered as key-sorted JSON so the key order that
 # charmcraft regenerates does not matter. An optional detail clarifies the
 # failure message.
+#
+# Both comparisons feed yq on stdin: CI installs yq as a strictly confined
+# snap, which gets a private /tmp and cannot open files the host shell
+# writes there, but a pipe from any host process is unrestricted.
 json_section_equal() {
-  local label="$1" archive_file="$2" archive_expr="$3"
+  local label="$1" member="$2" member_expr="$3"
   local expected_file="$4" expected_expr="$5" detail="${6:-}"
-  yq -o=json "$archive_expr" "$archive_file" | jq -S >"$tmp_dir/actual.json" ||
-    die "$label: could not render $archive_expr from $archive_file"
-  yq -o=json "$expected_expr" "$expected_file" | jq -S >"$tmp_dir/expected.json" ||
+  unzip -p "$archive" "$member" | yq -o=json "$member_expr" | jq -S >"$tmp_dir/actual.json" ||
+    die "$label: could not render $member_expr from the packed $member"
+  cat "$expected_file" | yq -o=json "$expected_expr" | jq -S >"$tmp_dir/expected.json" ||
     die "$label: could not render $expected_expr from $expected_file"
   if ! diff "$tmp_dir/actual.json" "$tmp_dir/expected.json"; then
     die "$label mismatch$detail"
@@ -65,9 +69,6 @@ for topology in "$@"; do
     base=${base_arch%-*}
     arch=${base_arch##*-}
 
-    unzip -p "$archive" metadata.yaml >"$tmp_dir/metadata.yaml"
-    unzip -p "$archive" config.yaml >"$tmp_dir/config.yaml"
-    unzip -p "$archive" manifest.yaml >"$tmp_dir/manifest.yaml"
     unzip -Z1 "$archive" >"$tmp_dir/files"
 
     # The entry point is exactly the file the override-prime step copies
@@ -86,10 +87,10 @@ for topology in "$@"; do
         die "$archive is missing asset directory src/$asset_dir/"
     done
     for section in name provides requires peers resources; do
-      json_section_equal "metadata $section" "$tmp_dir/metadata.yaml" ".$section" \
+      json_section_equal "metadata $section" metadata.yaml ".$section" \
         "$descriptor" ".$section" " (vs $descriptor)"
     done
-    json_section_equal "config options" "$tmp_dir/config.yaml" ".options" \
+    json_section_equal "config options" config.yaml ".options" \
       "$descriptor" ".config.options" " (vs $descriptor)"
 
     # Platform sanity: the manifest must agree with the file name. The
@@ -99,8 +100,8 @@ name: ubuntu
 channel: '$base'
 architectures: [$arch]
 EOF
-    json_section_equal "manifest" "$tmp_dir/manifest.yaml" ".bases[0]" \
-      "$tmp_dir/manifest-expected.yaml" "." " (file name says $base1/$arch)"
+    json_section_equal "manifest" manifest.yaml ".bases[0]" \
+      "$tmp_dir/manifest-expected.yaml" "." " (file name says $base/$arch)"
 
     # Build residue must not ship in the authored payload; the primed
     # venv's own compiled bytecode is normal.
