@@ -20,10 +20,17 @@ from charms.tempo_coordinator_k8s.v0.tracing import (
     TracingProviderAppData,
     TransportProtocolType,
 )
-from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus
+from ops.model import (
+    ActiveStatus,
+    BlockedStatus,
+    MaintenanceStatus,
+    Model,
+    Secret,
+    SecretNotFoundError,
+)
 from ops.testing import Harness
 
-from controller_charm import AgentConfException, JujuControllerCharm
+from controller_charm import AgentConfException, HAContractException, JujuControllerCharm
 from controlsocket import APIError
 from unixsocket import ConnectionError as SocketConnectionError
 
@@ -2860,3 +2867,275 @@ class MockNetwork:
 class MockBinding:
     def __init__(self, addresses):
         self.network = MockNetwork(addresses)
+
+
+SHARED_PAYLOAD = {
+    "bootstrap-info-generation": "sentinel-bootstrap-generation",
+    "controller-uuid": "sentinel-controller-uuid",
+    "controller-model-uuid": "sentinel-model-uuid",
+    "ca-cert": "sentinel-ca-cert",
+    "ca-private-key": "sentinel-ca-private-key",
+    "controller-cert": "sentinel-controller-cert",
+    "controller-private-key": "sentinel-controller-private-key",
+}
+
+JOIN_PAYLOAD = {
+    "join-generation": "sentinel-join-generation",
+    "unit-name": f"{APP_NAME}/1",
+    "controller-id": "1",
+    "controller-node-password": "sentinel-node-password",
+    "bootstrap-info-generation": "sentinel-bootstrap-generation",
+}
+
+JOIN_RECORD = {
+    "controller-id": "1",
+    "join-secret": "secret:sentinel-join-reference",
+    "join-generation": "sentinel-join-generation",
+    "bootstrap-info-generation": "sentinel-bootstrap-generation",
+    "phase": "admitted",
+}
+
+
+class TestHABootstrapInfoContract(unittest.TestCase):
+    """JUJU-10422 helper-level tests for the HA bootstrap-info contract."""
+
+    def setUp(self):
+        for method in (
+            "set_charm_tracing_config",
+            "set_workload_tracing_config",
+            "set_loki_endpoint",
+        ):
+            patcher = patch(f"controlsocket.ControlSocketClient.{method}")
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
+        self.addCleanup(self.harness.cleanup)
+        self.harness.begin()
+        self.charm = self.harness.charm
+
+    def test_controller_id_parsing(self):
+        for unit_name, controller_id in (
+            (f"{APP_NAME}/0", "0"),
+            (f"{APP_NAME}/1", "1"),
+            (f"{APP_NAME}/42", "42"),
+        ):
+            with self.subTest(unit_name=unit_name):
+                self.assertEqual(self.charm._ha_controller_id(unit_name), controller_id)
+
+        malformed = [
+            "",
+            "controller",
+            f"{APP_NAME}/",
+            "mysql/0",
+            f"{APP_NAME}/-1",
+            f"{APP_NAME}/+1",
+            f"{APP_NAME}/01",
+            f"{APP_NAME}/ 1",
+            f"{APP_NAME}/1 ",
+            f"{APP_NAME}/1.0",
+            f"{APP_NAME}/١",
+        ]
+        for unit_name in malformed:
+            with self.subTest(unit_name=unit_name):
+                with self.assertRaises(HAContractException):
+                    self.charm._ha_controller_id(unit_name)
+
+    def test_ha_labels_are_deterministic_and_distinct(self):
+        shared = self.charm._ha_shared_secret_label()
+        self.assertEqual(shared, f"{APP_NAME}-ha-v1-bootstrap-info")
+        self.assertEqual(self.charm._ha_shared_secret_label(), shared)
+
+        join1 = self.charm._ha_join_secret_label(f"{APP_NAME}/1")
+        self.assertEqual(join1, f"{APP_NAME}-ha-v1-join-{APP_NAME}-1")
+        self.assertEqual(self.charm._ha_join_secret_label(f"{APP_NAME}/1"), join1)
+        self.assertNotEqual(join1, self.charm._ha_join_secret_label(f"{APP_NAME}/2"))
+        self.assertNotEqual(join1, shared)
+
+    def test_ha_generated_values(self):
+        password = self.charm._ha_generate_password()
+        generation = self.charm._ha_generate_generation_id()
+        self.assertGreaterEqual(len(password), 24)
+        self.assertNotEqual(password, self.charm._ha_generate_password())
+        self.assertTrue(generation)
+        self.assertNotEqual(generation, self.charm._ha_generate_generation_id())
+
+        # Generated values must never reach StoredState.
+        stored_values = list(self.charm._stored._data._cache.values())
+        self.assertNotIn(password, stored_values)
+        self.assertNotIn(generation, stored_values)
+
+    def test_shared_payload_validation(self):
+        self.charm._ha_validate_shared_payload(dict(SHARED_PAYLOAD))
+
+        cases = []
+        missing = dict(SHARED_PAYLOAD)
+        del missing["ca-cert"]
+        cases.append(("missing key", missing))
+        extra = dict(SHARED_PAYLOAD, **{"system-identity": "sentinel-system-identity"})
+        cases.append(("extra key", extra))
+        empty = dict(SHARED_PAYLOAD, **{"ca-cert": ""})
+        cases.append(("empty value", empty))
+        non_string = dict(SHARED_PAYLOAD, **{"controller-uuid": 123})
+        cases.append(("non-string value", non_string))
+
+        for name, payload in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(HAContractException) as cm:
+                    self.charm._ha_validate_shared_payload(payload)
+                self.assertNotIn("sentinel", str(cm.exception))
+
+    def test_join_payload_validation(self):
+        selection = {
+            "unit_name": f"{APP_NAME}/1",
+            "controller_id": "1",
+            "bootstrap_info_generation": "sentinel-bootstrap-generation",
+        }
+        self.charm._ha_validate_join_payload(dict(JOIN_PAYLOAD), **selection)
+
+        mismatched = [
+            ("wrong unit name", dict(JOIN_PAYLOAD, **{"unit-name": f"{APP_NAME}/2"})),
+            ("wrong controller id", dict(JOIN_PAYLOAD, **{"controller-id": "2"})),
+            ("wrong generation", dict(JOIN_PAYLOAD, **{"bootstrap-info-generation": "other"})),
+        ]
+        for name, payload in mismatched:
+            with self.subTest(case=name):
+                with self.assertRaises(HAContractException) as cm:
+                    self.charm._ha_validate_join_payload(payload, **selection)
+                self.assertNotIn("sentinel", str(cm.exception))
+
+    def test_join_records_serialisation_is_canonical(self):
+        records = {
+            f"{APP_NAME}/2": dict(
+                JOIN_RECORD, **{"controller-id": "2", "join-secret": "secret:other"}
+            ),
+            f"{APP_NAME}/1": dict(JOIN_RECORD),
+        }
+        serialised = self.charm._ha_serialise_join_records(records)
+        # Deterministic: same input map, byte-identical output, unit keys sorted.
+        self.assertEqual(serialised, self.charm._ha_serialise_join_records(dict(records)))
+        self.assertLess(serialised.index(f'"{APP_NAME}/1"'), serialised.index(f'"{APP_NAME}/2"'))
+        self.assertEqual(self.charm._ha_parse_join_records(serialised), records)
+
+    def test_join_records_parsing_failures(self):
+        valid_record = dict(JOIN_RECORD)
+        cases = [
+            ("invalid json", "{not json"),
+            ("not a mapping", "[]"),
+            (
+                "missing record field",
+                json.dumps({
+                    f"{APP_NAME}/1": {k: v for k, v in valid_record.items() if k != "phase"}
+                }),
+            ),
+            (
+                "unknown phase",
+                json.dumps({f"{APP_NAME}/1": dict(valid_record, **{"phase": "bootstrap"})}),
+            ),
+            (
+                "controller id mismatch",
+                json.dumps({f"{APP_NAME}/1": dict(valid_record, **{"controller-id": "2"})}),
+            ),
+        ]
+        for name, raw in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(HAContractException):
+                    self.charm._ha_parse_join_records(raw)
+
+    def test_runtime_ack_parsing(self):
+        self.assertIsNone(self.charm._ha_parse_runtime_ack(None))
+
+        ack = {
+            "phase": "runtime-staged",
+            "bootstrap-info-generation": "sentinel-bootstrap-generation",
+            "join-generation": "sentinel-join-generation",
+        }
+        self.assertEqual(self.charm._ha_parse_runtime_ack(json.dumps(ack)), ack)
+
+        cases = [
+            ("invalid json", "{not json"),
+            ("missing field", '{"phase": "runtime-staged"}'),
+            ("unknown phase", json.dumps(dict(ack, **{"phase": "bootstrap"}))),
+            ("extra field", json.dumps(dict(ack, **{"extra": "value"}))),
+        ]
+        for name, raw in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(HAContractException):
+                    self.charm._ha_parse_runtime_ack(raw)
+
+    def test_selection_tuples(self):
+        record = dict(JOIN_RECORD)
+        self.assertEqual(
+            self.charm._ha_selection(record),
+            ("sentinel-bootstrap-generation", "sentinel-join-generation", "1"),
+        )
+        self.assertEqual(
+            self.charm._ha_selection(dict(JOIN_RECORD)), self.charm._ha_selection(record)
+        )
+        self.assertNotEqual(
+            self.charm._ha_selection(record),
+            self.charm._ha_selection(dict(JOIN_RECORD, **{"join-generation": "other"})),
+        )
+        self.assertNotEqual(
+            self.charm._ha_selection(record),
+            self.charm._ha_selection(dict(JOIN_RECORD, **{"bootstrap-info-generation": "other"})),
+        )
+
+        ack = {
+            "phase": "runtime-staged",
+            "bootstrap-info-generation": "sentinel-bootstrap-generation",
+            "join-generation": "sentinel-join-generation",
+        }
+        self.assertTrue(self.charm._ha_ack_matches_selection(ack, record))
+        self.assertFalse(
+            self.charm._ha_ack_matches_selection(dict(ack, **{"join-generation": "other"}), record)
+        )
+        self.assertFalse(self.charm._ha_ack_matches_selection(None, record))
+
+    def test_api_port_parsing(self):
+        self.assertEqual(self.charm._ha_parse_api_port("17070"), 17070)
+        self.assertEqual(self.charm._ha_parse_api_port("1"), 1)
+        self.assertEqual(self.charm._ha_parse_api_port("65535"), 65535)
+        for bad in ("0", "65536", "-1", "1707o", " 17070", "17070.0", None):
+            with self.subTest(raw=bad):
+                with self.assertRaises(HAContractException):
+                    self.charm._ha_parse_api_port(bad)
+
+    def test_secret_ownership_helpers(self):
+        shared_label = self.charm._ha_shared_secret_label()
+
+        with self.assertRaises(HAContractException):
+            self.charm._ha_create_owner_secret(shared_label, dict(SHARED_PAYLOAD))
+        with self.assertRaises(SecretNotFoundError):
+            self.charm._ha_owner_secret(shared_label)
+
+        self.harness.set_leader(True)
+        with patch.object(Secret, "set_content", autospec=True) as mock_set_content:
+            created = self.charm._ha_create_owner_secret(shared_label, dict(SHARED_PAYLOAD))
+            looked_up = self.charm._ha_owner_secret(shared_label)
+        mock_set_content.assert_not_called()
+        self.assertEqual(looked_up.get_info().id, created.id)
+        self.assertEqual(looked_up.get_content(), SHARED_PAYLOAD)
+
+        # Consumer reads take the published reference only, never a label.
+        model = self.charm.model
+        with patch.object(Model, "get_secret", Mock(wraps=model.get_secret)) as get_secret:
+            fetched = self.charm._ha_consumer_secret(created.id)
+        get_secret.assert_called_once_with(id=created.id)
+        self.assertEqual(fetched.get_content(), SHARED_PAYLOAD)
+
+    def test_owner_labels_preserved_by_consumer_reads(self):
+        self.harness.set_leader(True)
+        join_label = self.charm._ha_join_secret_label(f"{APP_NAME}/1")
+        shared = self.charm._ha_create_owner_secret(
+            self.charm._ha_shared_secret_label(), dict(SHARED_PAYLOAD)
+        )
+        join = self.charm._ha_create_owner_secret(join_label, dict(JOIN_PAYLOAD))
+
+        for reference in (shared.id, join.id):
+            self.charm._ha_consumer_secret(reference)
+
+        self.assertEqual(
+            self.charm._ha_owner_secret(self.charm._ha_shared_secret_label()).get_info().id,
+            shared.id,
+        )
+        self.assertEqual(self.charm._ha_owner_secret(join_label).get_info().id, join.id)

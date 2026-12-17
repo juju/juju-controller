@@ -45,6 +45,44 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
     ALL_BIND_ADDRS_KEY = "db-bind-addresses"
     AGENT_ID_KEY = "agent-id"
 
+    # HA bootstrap-info coordination keys (JUJU-10422). Application data
+    # on the dbcluster peer relation:
+    HA_BOOTSTRAP_INFO_SECRET_KEY = "ha-bootstrap-info-secret"
+    HA_BOOTSTRAP_INFO_GENERATION_KEY = "ha-bootstrap-info-generation"
+    HA_RUNTIME_API_PORT_KEY = "ha-runtime-api-port"
+    HA_JOIN_RECORDS_KEY = "ha-join-records"
+    # A joining unit's acknowledgement, in its own databag:
+    HA_RUNTIME_INFO_KEY = "ha-runtime-info"
+
+    # Exact secret payload and record key sets for the same contract.
+    HA_SHARED_PAYLOAD_KEYS = frozenset({
+        "bootstrap-info-generation",
+        "controller-uuid",
+        "controller-model-uuid",
+        "ca-cert",
+        "ca-private-key",
+        "controller-cert",
+        "controller-private-key",
+    })
+    HA_JOIN_PAYLOAD_KEYS = frozenset({
+        "join-generation",
+        "unit-name",
+        "controller-id",
+        "controller-node-password",
+        "bootstrap-info-generation",
+    })
+    HA_JOIN_RECORD_KEYS = frozenset({
+        "controller-id",
+        "join-secret",
+        "join-generation",
+        "bootstrap-info-generation",
+        "phase",
+    })
+    HA_ACK_PAYLOAD_KEYS = frozenset({"phase", "bootstrap-info-generation", "join-generation"})
+    HA_PHASE_ADMITTED = "admitted"
+    HA_PHASE_RUNTIME_STAGED = "runtime-staged"
+    HA_PHASES = frozenset({HA_PHASE_ADMITTED, HA_PHASE_RUNTIME_STAGED})
+
     _stored = StoredState()
 
     @classmethod
@@ -489,6 +527,176 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
     def _on_dbcluster_leader_elected(self, _event):
         for relation in self.model.relations["dbcluster"]:
             self._update_bind_addresses(relation)
+
+    # ------------------------------------------------------------------
+    # HA bootstrap-info contract helpers (JUJU-10422).
+    #
+    # These helpers are the single source of truth for the secret and
+    # relation-data contract used by the scale-out reconciliation. They
+    # are strict, redacted parsers and thin lookups: they never mutate a
+    # secret (no set_content), never write relation data, and never log
+    # parsed content. Contract violations raise HAContractException with
+    # a message naming only the record/field class, never its value.
+    # ------------------------------------------------------------------
+
+    def _ha_controller_id(self, unit_name: str) -> str:
+        """Return the canonical controller ID for a unit name.
+
+        The name must belong to the current application and carry a
+        canonical non-negative decimal suffix. Malformed, signed,
+        whitespace-padded, non-numeric, or wrong-application values are
+        rejected, never coerced into another controller ID.
+        """
+        prefix = f"{self.app.name}/"
+        if not isinstance(unit_name, str) or not unit_name.startswith(prefix):
+            raise HAContractException("unit name does not belong to this application")
+        suffix = unit_name[len(prefix) :]
+        if not suffix.isascii() or not suffix.isdigit():
+            raise HAContractException("controller ID suffix is not a decimal number")
+        if len(suffix) > 1 and suffix.startswith("0"):
+            raise HAContractException("controller ID suffix has a leading zero")
+        return suffix
+
+    @staticmethod
+    def _ha_generate_password() -> str:
+        """Generate a controller-node password.
+
+        The token size is explicit so the result always clears Juju's
+        minimum agent-password length (24 characters) with high entropy.
+        """
+        return secrets.token_urlsafe(32)
+
+    @staticmethod
+    def _ha_generate_generation_id() -> str:
+        """Generate an opaque, unpredictable generation identifier."""
+        return secrets.token_urlsafe(16)
+
+    def _ha_shared_secret_label(self) -> str:
+        """Deterministic owner label for the shared bootstrap-info secret."""
+        return f"{self.app.name}-ha-v1-bootstrap-info"
+
+    def _ha_join_secret_label(self, unit_name: str) -> str:
+        """Deterministic owner label for a unit's join secret."""
+        return f"{self.app.name}-ha-v1-join-{unit_name.replace('/', '-')}"
+
+    @staticmethod
+    def _ha_require_exact_fields(record, keys, record_name: str):
+        """Require a mapping with exactly keys, every value a non-empty string."""
+        if not isinstance(record, dict):
+            raise HAContractException(f"{record_name} is not a mapping")
+        if set(record) != set(keys):
+            raise HAContractException(f"{record_name} does not have the exact required fields")
+        for key in keys:
+            value = record[key]
+            if not isinstance(value, str) or not value:
+                raise HAContractException(f"{record_name} field {key!r} is not a non-empty string")
+
+    @classmethod
+    def _ha_validate_shared_payload(cls, content) -> None:
+        """Validate the exact shared bootstrap-info secret payload."""
+        cls._ha_require_exact_fields(
+            content, cls.HA_SHARED_PAYLOAD_KEYS, "shared bootstrap-info payload"
+        )
+
+    @classmethod
+    def _ha_validate_join_payload(
+        cls, content, *, unit_name, controller_id, bootstrap_info_generation
+    ) -> None:
+        """Validate the join secret payload against its selected record."""
+        cls._ha_require_exact_fields(content, cls.HA_JOIN_PAYLOAD_KEYS, "join payload")
+        if content["unit-name"] != unit_name:
+            raise HAContractException("join payload unit name does not match its record")
+        if content["controller-id"] != controller_id:
+            raise HAContractException("join payload controller ID does not match its record")
+        if content["bootstrap-info-generation"] != bootstrap_info_generation:
+            raise HAContractException(
+                "join payload bootstrap-info generation does not match its record"
+            )
+
+    @staticmethod
+    def _ha_serialise_join_records(records) -> str:
+        """Serialise the join-record map deterministically (sorted keys)."""
+        return json.dumps(records, sort_keys=True)
+
+    def _ha_parse_join_records(self, raw):
+        """Parse and strictly validate the ha-join-records relation data."""
+        try:
+            records = json.loads(raw)
+        except (TypeError, ValueError):
+            raise HAContractException("join records are not valid JSON") from None
+        if not isinstance(records, dict):
+            raise HAContractException("join records are not a mapping keyed by unit name")
+        for unit_name, record in records.items():
+            self._ha_require_exact_fields(record, self.HA_JOIN_RECORD_KEYS, "join record")
+            if record["phase"] not in self.HA_PHASES:
+                raise HAContractException("join record has an unknown phase")
+            if self._ha_controller_id(unit_name) != record["controller-id"]:
+                raise HAContractException("join record controller ID does not match its unit name")
+        return records
+
+    @classmethod
+    def _ha_parse_runtime_ack(cls, raw):
+        """Parse a unit's ha-runtime-info acknowledgement; None when absent."""
+        if raw is None:
+            return None
+        try:
+            ack = json.loads(raw)
+        except (TypeError, ValueError):
+            raise HAContractException("runtime acknowledgement is not valid JSON") from None
+        cls._ha_require_exact_fields(ack, cls.HA_ACK_PAYLOAD_KEYS, "runtime acknowledgement")
+        if ack["phase"] not in cls.HA_PHASES:
+            raise HAContractException("runtime acknowledgement has an unknown phase")
+        return ack
+
+    @staticmethod
+    def _ha_selection(record) -> tuple[str, str, str]:
+        """Return the immutable selection tuple for a join record."""
+        return (
+            record["bootstrap-info-generation"],
+            record["join-generation"],
+            record["controller-id"],
+        )
+
+    @classmethod
+    def _ha_ack_selection(cls, ack, controller_id: str) -> tuple[str, str, str]:
+        """Selection tuple for a unit acknowledgement paired with its controller ID."""
+        return (ack["bootstrap-info-generation"], ack["join-generation"], controller_id)
+
+    @classmethod
+    def _ha_ack_matches_selection(cls, ack, record) -> bool:
+        """True when the acknowledgement equals the record's selection."""
+        return ack is not None and cls._ha_ack_selection(
+            ack, record["controller-id"]
+        ) == cls._ha_selection(record)
+
+    @staticmethod
+    def _ha_parse_api_port(raw) -> int:
+        """Parse the ha-runtime-api-port relation value."""
+        if not isinstance(raw, str) or not raw.isascii() or not raw.isdigit():
+            raise HAContractException("runtime API port is not a decimal integer")
+        port = int(raw)
+        if not 1 <= port <= 65535:
+            raise HAContractException("runtime API port is outside the valid TCP range")
+        return port
+
+    def _ha_owner_secret(self, label: str):
+        """Look up an application-owned secret by its deterministic label."""
+        return self.model.get_secret(label=label)
+
+    def _ha_create_owner_secret(self, label: str, content: dict):
+        """Create an application-owned secret; valid only under leadership."""
+        if not self.unit.is_leader():
+            raise HAContractException("owner secret creation requires charm leadership")
+        return self.app.add_secret(content, label=label)
+
+    def _ha_consumer_secret(self, reference: str):
+        """Fetch a secret by its published reference only.
+
+        The reference is used without a label: pairing an ID with a
+        different label would re-label the application-owned secret and
+        destroy the deterministic owner label used for leader recovery.
+        """
+        return self.model.get_secret(id=reference)
 
     def _on_tracing_relation_changed(self, event):
         if not self.charm_tracing_requirer.is_ready(event.relation):
@@ -949,6 +1157,14 @@ def generate_password() -> str:
 
 class AgentConfException(Exception):
     """Raised when there are errors regarding agent configuration."""
+
+
+class HAContractException(Exception):
+    """Raised when HA bootstrap-info contract data is malformed or mismatched.
+
+    The message identifies the record or field class only; it must never
+    include a private value from the rejected record.
+    """
 
 
 class ControllerProcessException(Exception):
