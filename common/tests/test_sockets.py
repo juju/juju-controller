@@ -10,7 +10,11 @@ import urllib.error
 import controlsocket
 from configchangesocket import ConfigChangeSocketClient
 from controlsocket import ControlSocketClient
+from tests.test_paths import load_entry_point_module
 from unixsocket import APIError, ConnectionError
+
+machine_charm = load_entry_point_module("machine")
+MachineControlSocketClient = machine_charm.MachineControlSocketClient
 
 
 class TestAPIErrorReexport(unittest.TestCase):
@@ -365,7 +369,7 @@ class TestClass(unittest.TestCase):
 
     def test_get_controller_bootstrap_info_success(self):
         mock_opener = MockOpener(self)
-        control_socket = ControlSocketClient("fake_socket_path", opener=mock_opener)
+        control_socket = MachineControlSocketClient("fake_socket_path", opener=mock_opener)
 
         mock_opener.expect(
             url="http://localhost/controller-bootstrap-info",
@@ -409,7 +413,7 @@ class TestClass(unittest.TestCase):
 
     def test_ensure_controller_node_success(self):
         mock_opener = MockOpener(self)
-        control_socket = ControlSocketClient("fake_socket_path", opener=mock_opener)
+        control_socket = MachineControlSocketClient("fake_socket_path", opener=mock_opener)
 
         mock_opener.expect(
             url="http://localhost/controller-node-admission",
@@ -425,7 +429,7 @@ class TestClass(unittest.TestCase):
 
     def test_ensure_controller_node_conflict(self):
         mock_opener = MockOpener(self)
-        control_socket = ControlSocketClient("fake_socket_path", opener=mock_opener)
+        control_socket = MachineControlSocketClient("fake_socket_path", opener=mock_opener)
 
         mock_opener.expect(
             url="http://localhost/controller-node-admission",
@@ -448,7 +452,7 @@ class TestClass(unittest.TestCase):
 
     def test_ha_operations_do_not_log_private_values(self):
         mock_opener = MockOpener(self)
-        control_socket = ControlSocketClient("fake_socket_path", opener=mock_opener)
+        control_socket = MachineControlSocketClient("fake_socket_path", opener=mock_opener)
         private_values = [
             "sentinel-password",
             "sentinel-ca-private-key",
@@ -457,9 +461,11 @@ class TestClass(unittest.TestCase):
 
         captured: list = []
         handler = RecordingHandler(captured)
-        controlsocket.logger.addHandler(handler)
-        original_level = controlsocket.logger.level
-        controlsocket.logger.setLevel(logging.DEBUG)
+        loggers = (controlsocket.logger, machine_charm.logger)
+        original_levels = [logger.level for logger in loggers]
+        for logger in loggers:
+            logger.addHandler(handler)
+            logger.setLevel(logging.DEBUG)
         try:
             mock_opener.expect(
                 url="http://localhost/controller-bootstrap-info",
@@ -491,8 +497,9 @@ class TestClass(unittest.TestCase):
             )
             control_socket.ensure_controller_node("1", "sentinel-password")
         finally:
-            controlsocket.logger.setLevel(original_level)
-            controlsocket.logger.removeHandler(handler)
+            for logger, original_level in zip(loggers, original_levels):
+                logger.setLevel(original_level)
+                logger.removeHandler(handler)
 
         for message in captured:
             for private_value in private_values:

@@ -13,8 +13,8 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, mock_open, patch
+from unittest.mock import call as mock_call
 
-import ops.charm
 import yaml
 from charms.certificate_transfer_interface.v1.certificate_transfer import (
     ProviderApplicationData,
@@ -39,14 +39,20 @@ from ops.model import (
 from ops.testing import Harness
 
 import controller_charm
+import controlsocket
 from controller_charm import (
     AgentConfException,
-    HABootstrapInfoException,
-    HAContractException,
     JujuControllerCharm,
 )
 from controlsocket import APIError
+from tests.test_paths import load_entry_point_module
 from unixsocket import ConnectionError as SocketConnectionError
+
+machine_charm = load_entry_point_module("machine")
+MachinesControllerCharm = machine_charm.MachinesControllerCharm
+HABootstrapInfoException = machine_charm.HABootstrapInfoException
+HAContractException = machine_charm.HAContractException
+KubernetesControllerCharm = load_entry_point_module("kubernetes").KubernetesControllerCharm
 
 runtime_conf = """
 api-addresses:
@@ -239,6 +245,68 @@ class TestHarnessSchemaMatchesDescriptors(unittest.TestCase):
                 self.assertEqual(descriptor["config"], inline)
 
 
+class TestKubernetesHABoundary(unittest.TestCase):
+    def test_hooks_never_run_machine_ha_regardless_of_pebble_environment(self):
+        for pebble_socket in (None, "", "/tmp/pebble.sock"):
+            with self.subTest(pebble_socket=pebble_socket), patch.dict(os.environ, {}):
+                if pebble_socket is None:
+                    os.environ.pop("PEBBLE_SOCKET", None)
+                else:
+                    os.environ["PEBBLE_SOCKET"] = pebble_socket
+
+                with (
+                    patch.object(JujuControllerCharm, "_update_bind_addresses") as topology,
+                    patch.object(JujuControllerCharm, "_update_charm_tracing_config"),
+                    patch.object(JujuControllerCharm, "_update_workload_tracing_config"),
+                    patch.object(JujuControllerCharm, "_reconcile_loki_endpoint"),
+                    patch.object(JujuControllerCharm, "_current_s3_config", return_value=None),
+                    patch.object(
+                        machine_charm.MachineControlSocketClient, "get_controller_bootstrap_info"
+                    ) as export,
+                    patch.object(
+                        machine_charm.MachineControlSocketClient, "ensure_controller_node"
+                    ) as admission,
+                    patch.object(MachinesControllerCharm, "_ha_run_init") as init,
+                    patch.object(Secret, "remove_all_revisions", autospec=True) as remove,
+                ):
+                    harness = Harness(
+                        KubernetesControllerCharm, meta=CHARM_META, config=CHARM_CONFIG
+                    )
+                    self.addCleanup(harness.cleanup)
+                    harness.begin()
+                    harness.set_leader(True)
+                    secret = harness.charm.app.add_secret(
+                        {"value": "retained"}, label="controller-ha-v1-join-controller-1"
+                    )
+                    self.assertIs(
+                        type(harness.charm._control_socket), controlsocket.ControlSocketClient
+                    )
+                    self.assertFalse(hasattr(harness.charm, "_reconcile_local_runtime_info"))
+
+                    with patch.object(Application, "add_secret", autospec=True) as add_secret:
+                        relation_id = harness.add_relation("dbcluster", APP_NAME)
+                        harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
+                        harness.update_relation_data(
+                            relation_id, f"{APP_NAME}/1", {"db-bind-address": "192.0.2.1"}
+                        )
+                        harness.update_relation_data(
+                            relation_id, APP_NAME, {"ha-join-info": "not-machine-join-info"}
+                        )
+                        harness.set_leader(False)
+                        harness.set_leader(True)
+                        harness.charm.on.start.emit()
+                        harness.remove_relation_unit(relation_id, f"{APP_NAME}/1")
+                        harness.trigger_secret_removal(secret.id, revision=1)
+                    add_secret.assert_not_called()
+
+                    self.assertGreaterEqual(topology.call_count, 2)
+                    export.assert_not_called()
+                    admission.assert_not_called()
+                    init.assert_not_called()
+                    remove.assert_not_called()
+                    self.assertEqual(harness.get_secret_revisions(secret.id), [1])
+
+
 def tracing_provider_data(http_url="http://tempo-http:4318", grpc_url="tempo-grpc:4317"):
     return TracingProviderAppData(
         receivers=[
@@ -268,15 +336,6 @@ class TestCharm(unittest.TestCase):
             patcher = patch(f"controlsocket.ControlSocketClient.{method}")
             patcher.start()
             self.addCleanup(patcher.stop)
-        patcher = patch(
-            "controlsocket.ControlSocketClient.get_controller_bootstrap_info",
-            return_value=HA_EXPORT_INFO,
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        patcher = patch("controlsocket.ControlSocketClient.ensure_controller_node")
-        patcher.start()
-        self.addCleanup(patcher.stop)
         self.harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
         self.addCleanup(self.harness.cleanup)
         self.harness.begin()
@@ -1976,9 +2035,8 @@ class TestCharm(unittest.TestCase):
     ):
         # A joining unit's controller workload is not started yet, so
         # its config-change socket does not exist. The relation-changed
-        # hook must run to completion: the bind publication defers, the
-        # configuration file update still applies without a reload
-        # request, and the local staging reconcile keeps its turn.
+        # hook must run to completion: the bind publication defers and the
+        # configuration file update still applies without a reload request.
         harness = self.harness
         mock_get_binding.return_value = MockBinding(["192.168.1.17"])
 
@@ -1990,13 +2048,11 @@ class TestCharm(unittest.TestCase):
         mock_get_agent_id.side_effect = absent_socket
         mock_reload_config.side_effect = absent_socket
 
-        with patch.object(JujuControllerCharm, "_reconcile_local_runtime_info") as mock_stage:
-            harness.update_relation_data(
-                relation_id,
-                f"{APP_NAME}/1",
-                {"db-bind-address": "192.168.1.100", "agent-id": "9"},
-            )
-        mock_stage.assert_called_once()
+        harness.update_relation_data(
+            relation_id,
+            f"{APP_NAME}/1",
+            {"db-bind-address": "192.168.1.100", "agent-id": "9"},
+        )
 
         unit_data = harness.get_relation_data(relation_id, f"{APP_NAME}/0")
         self.assertNotIn("db-bind-address", unit_data)
@@ -2005,6 +2061,45 @@ class TestCharm(unittest.TestCase):
         # skipped, because no workload is listening to serve it.
         self.assertEqual(mock_reload_config.call_count, 1)
         self.assertEqual(harness.charm._stored.all_bind_addresses, {})
+
+    def test_machine_dbcluster_change_reconciles_ha_before_workload_start(self):
+        absent_socket = SocketConnectionError(
+            FileNotFoundError(errno.ENOENT, "No such file or directory")
+        )
+        with (
+            patch("builtins.open", mock_open(read_data=runtime_conf)),
+            patch("ops.model.Model.get_binding", return_value=MockBinding(["192.168.1.17"])),
+            patch(
+                "configchangesocket.ConfigChangeSocketClient.get_controller_agent_id",
+                side_effect=absent_socket,
+            ),
+            patch(
+                "configchangesocket.ConfigChangeSocketClient.reload_config",
+                side_effect=absent_socket,
+            ) as reload_config,
+            patch.object(MachinesControllerCharm, "_reconcile_local_runtime_info") as local,
+            patch.object(MachinesControllerCharm, "_reconcile_leader_ha_bootstrap_info") as leader,
+        ):
+            harness = Harness(MachinesControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
+            self.addCleanup(harness.cleanup)
+            harness.begin()
+            relation_id = harness.add_relation("dbcluster", APP_NAME)
+            harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
+            local.reset_mock()
+            leader.reset_mock()
+            reload_config.reset_mock()
+
+            harness.update_relation_data(
+                relation_id,
+                f"{APP_NAME}/1",
+                {"db-bind-address": "192.168.1.100", "agent-id": "9"},
+            )
+
+            relation = harness.model.get_relation("dbcluster", relation_id)
+            leader.assert_called_once_with(relation)
+            local.assert_called_once_with(relation)
+            reload_config.assert_called_once()
+            self.assertNotIn("db-bind-address", relation.data[harness.charm.unit])
 
     @patch("configchangesocket.ConfigChangeSocketClient.get_controller_agent_id")
     @patch("ops.model.Model.get_binding")
@@ -2029,8 +2124,8 @@ class TestCharm(unittest.TestCase):
             )
 
     @patch.object(JujuControllerCharm, "_update_bind_addresses")
-    @patch.object(JujuControllerCharm, "_reconcile_local_runtime_info")
-    @patch.object(JujuControllerCharm, "_reconcile_leader_ha_bootstrap_info")
+    @patch.object(MachinesControllerCharm, "_reconcile_local_runtime_info")
+    @patch.object(MachinesControllerCharm, "_reconcile_leader_ha_bootstrap_info")
     def test_dbcluster_relation_changed_invokes_ha_reconcilers(
         self, leader_reconcile, local_reconcile, _update_bind
     ):
@@ -2038,11 +2133,16 @@ class TestCharm(unittest.TestCase):
         # after an incomplete join, the event must re-run the leader
         # bootstrap-info reconciliation and the local runtime staging
         # with the changed relation.
-        harness = self.harness
+        harness = Harness(MachinesControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
+        self.addCleanup(harness.cleanup)
+        harness.begin()
+        calls = Mock()
+        calls.attach_mock(_update_bind, "topology")
+        calls.attach_mock(leader_reconcile, "leader")
+        calls.attach_mock(local_reconcile, "local")
         relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
         harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
-        leader_reconcile.reset_mock()
-        local_reconcile.reset_mock()
+        calls.reset_mock()
 
         harness.update_relation_data(
             relation_id, f"{APP_NAME}/1", {"db-bind-address": "192.168.1.100"}
@@ -2053,6 +2153,67 @@ class TestCharm(unittest.TestCase):
         relation = leader_reconcile.call_args.args[0]
         self.assertIs(relation, local_reconcile.call_args.args[0])
         self.assertEqual(relation.name, "dbcluster")
+        self.assertEqual(
+            calls.mock_calls,
+            [mock_call.topology(relation), mock_call.leader(relation), mock_call.local(relation)],
+        )
+
+    def test_machine_leader_reconciles_ha_before_shared_leader_work(self):
+        with (
+            patch.object(MachinesControllerCharm, "_reconcile_leader_ha_bootstrap_info") as leader,
+            patch.object(MachinesControllerCharm, "_reconcile_local_runtime_info") as local,
+            patch.object(JujuControllerCharm, "_update_bind_addresses"),
+            patch.object(JujuControllerCharm, "_update_charm_tracing_config") as tracing,
+            patch.object(JujuControllerCharm, "_update_workload_tracing_config") as workload,
+            patch.object(JujuControllerCharm, "_reconcile_loki_endpoint") as loki,
+            patch.object(JujuControllerCharm, "_current_s3_config", return_value=None) as s3,
+        ):
+            harness = Harness(MachinesControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
+            self.addCleanup(harness.cleanup)
+            harness.begin()
+            relation_id = harness.add_relation("dbcluster", APP_NAME)
+            relation = harness.model.get_relation("dbcluster", relation_id)
+            calls = Mock()
+            for name, mock in (
+                ("leader", leader),
+                ("local", local),
+                ("tracing", tracing),
+                ("workload", workload),
+                ("loki", loki),
+                ("s3", s3),
+            ):
+                calls.attach_mock(mock, name)
+            calls.reset_mock()
+
+            harness.set_leader(True)
+
+            self.assertEqual(
+                calls.mock_calls,
+                [
+                    mock_call.leader(relation),
+                    mock_call.local(relation),
+                    mock_call.tracing(),
+                    mock_call.workload(),
+                    mock_call.loki(),
+                    mock_call.s3(),
+                ],
+            )
+
+    def test_machine_start_failure_does_not_run_shared_start(self):
+        with patch.object(
+            MachinesControllerCharm,
+            "_reconcile_local_runtime_info",
+            side_effect=HABootstrapInfoException("staging failed"),
+        ):
+            harness = Harness(MachinesControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
+            self.addCleanup(harness.cleanup)
+            harness.begin()
+            harness.add_relation("dbcluster", APP_NAME)
+
+            with self.assertRaisesRegex(HABootstrapInfoException, "staging failed"):
+                harness.charm.on.start.emit()
+
+            self.assertNotIsInstance(harness.charm.unit.status, ActiveStatus)
 
     @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf)
     @patch("configchangesocket.ConfigChangeSocketClient.get_controller_agent_id")
@@ -3123,7 +3284,7 @@ class TestHABootstrapInfoContract(unittest.TestCase):
             patcher = patch(f"controlsocket.ControlSocketClient.{method}")
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
+        self.harness = Harness(MachinesControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
         self.addCleanup(self.harness.cleanup)
         self.harness.begin()
         self.charm = self.harness.charm
@@ -3394,13 +3555,16 @@ class TestHABootstrapInfoReconciliation(unittest.TestCase):
             patcher = patch(f"controlsocket.ControlSocketClient.{method}")
             patcher.start()
             self.addCleanup(patcher.stop)
-        export_patcher = patch(
-            "controlsocket.ControlSocketClient.get_controller_bootstrap_info",
+        export_patcher = patch.object(
+            machine_charm.MachineControlSocketClient,
+            "get_controller_bootstrap_info",
             return_value=HA_EXPORT_INFO,
         )
         self.mock_export = export_patcher.start()
         self.addCleanup(export_patcher.stop)
-        admission_patcher = patch("controlsocket.ControlSocketClient.ensure_controller_node")
+        admission_patcher = patch.object(
+            machine_charm.MachineControlSocketClient, "ensure_controller_node"
+        )
         self.mock_admission = admission_patcher.start()
         self.addCleanup(admission_patcher.stop)
         agent_id_patcher = patch(
@@ -3416,7 +3580,7 @@ class TestHABootstrapInfoReconciliation(unittest.TestCase):
         open_patcher.start()
         self.addCleanup(open_patcher.stop)
 
-        self.harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
+        self.harness = Harness(MachinesControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
         self.addCleanup(self.harness.cleanup)
         self.harness.begin()
         self.charm = self.harness.charm
@@ -3612,7 +3776,7 @@ class TestHABootstrapInfoReconciliation(unittest.TestCase):
         self.harness.set_leader(True)
         relation = self._relation([f"{APP_NAME}/1"])
         passwords = ["first-password-before-failed-flush", "second-password-after-failed-flush"]
-        with patch.object(JujuControllerCharm, "_ha_generate_password", side_effect=passwords):
+        with patch.object(MachinesControllerCharm, "_ha_generate_password", side_effect=passwords):
             self.charm._reconcile_leader_ha_bootstrap_info(relation)
             self.assertEqual(
                 self._join_secret_content(1)["controller-node-password"], passwords[0]
@@ -3621,7 +3785,7 @@ class TestHABootstrapInfoReconciliation(unittest.TestCase):
 
             # Discard the first Harness to model Juju losing the pending secret
             # and relation changes when its hook flush fails.
-            retry = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
+            retry = Harness(MachinesControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
             self.addCleanup(retry.cleanup)
             retry.begin()
             retry.set_leader(True)
@@ -3809,7 +3973,7 @@ class TestHABootstrapInfoReconciliation(unittest.TestCase):
         })
 
         with patch.object(
-            JujuControllerCharm,
+            MachinesControllerCharm,
             "_ha_generate_material_id",
             return_value=JOIN_PAYLOAD["shared-material-id"],
         ):
@@ -4004,18 +4168,24 @@ class TestHABootstrapInfoReconciliation(unittest.TestCase):
         self.assertTrue(join_content["controller-node-password"])
         self.assertEqual(relation.data[self.charm.app][self.charm.HA_JOIN_INFO_KEY], prepared)
 
-    def test_kubernetes_environment_is_noop(self):
+    def test_machine_reconciliation_does_not_depend_on_pebble_environment(self):
         self.harness.set_leader(True)
         relation = self._relation([f"{APP_NAME}/1"])
         for value in ("/tmp/pebble.sock", ""):
             with self.subTest(pebble_socket=value):
                 with patch.dict(os.environ, {"PEBBLE_SOCKET": value}):
                     self.charm._reconcile_leader_ha_bootstrap_info(relation)
-        self.mock_export.assert_not_called()
+        self.assertEqual(self.mock_export.call_count, 2)
         self.mock_admission.assert_not_called()
-        with self.assertRaises(SecretNotFoundError):
-            self.charm._ha_owner_secret(self.charm._ha_shared_secret_label())
-        self.assertEqual(relation.data[self.charm.app], {})
+        self.charm._ha_owner_secret(self.charm._ha_shared_secret_label())
+        join_info = self.charm._ha_parse_join_info(
+            relation.data[self.charm.app][self.charm.HA_JOIN_INFO_KEY]
+        )
+        self.assertEqual(join_info[f"{APP_NAME}/1"]["phase"], "prepared")
+        begin_next_ha_hook(self.charm)
+        with patch.dict(os.environ, {"PEBBLE_SOCKET": ""}):
+            self.charm._reconcile_leader_ha_bootstrap_info(relation)
+        self.mock_admission.assert_called_once()
 
     def test_completed_acknowledgement_prevents_second_admission(self):
         self.harness.set_leader(True)
@@ -4062,7 +4232,7 @@ class TestHABootstrapInfoReconciliation(unittest.TestCase):
                 ack[field] = "admitted" if field == "phase" else "stale-material-id"
                 with (
                     patch.object(JujuControllerCharm, "_update_bind_addresses"),
-                    patch.object(JujuControllerCharm, "_reconcile_leader_ha_bootstrap_info"),
+                    patch.object(MachinesControllerCharm, "_reconcile_leader_ha_bootstrap_info"),
                 ):
                     self.harness.update_relation_data(
                         relation.id,
@@ -4102,7 +4272,7 @@ class TestLocalRuntimeStaging(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         leader_reconcile_patcher = patch.object(
-            JujuControllerCharm, "_reconcile_leader_ha_bootstrap_info"
+            MachinesControllerCharm, "_reconcile_leader_ha_bootstrap_info"
         )
         leader_reconcile_patcher.start()
         self.addCleanup(leader_reconcile_patcher.stop)
@@ -4120,7 +4290,7 @@ class TestLocalRuntimeStaging(unittest.TestCase):
         self.stage_root = tempfile.TemporaryDirectory()
         self.addCleanup(self.stage_root.cleanup)
         data_dir_patcher = patch.object(
-            FixedPathControllerCharm, "_data_dir", classmethod(lambda cls: self.stage_root.name)
+            MachinesControllerCharm, "_data_dir", classmethod(lambda cls: self.stage_root.name)
         )
         data_dir_patcher.start()
         self.addCleanup(data_dir_patcher.stop)
@@ -4136,7 +4306,7 @@ class TestLocalRuntimeStaging(unittest.TestCase):
                     "capture_output": True,
                     "text": True,
                     "check": False,
-                    "timeout": controller_charm._HA_INIT_TIMEOUT_SECONDS,
+                    "timeout": MachinesControllerCharm._HA_INIT_TIMEOUT_SECONDS,
                 },
             )
             self.init_commands.append(command)
@@ -4153,11 +4323,11 @@ class TestLocalRuntimeStaging(unittest.TestCase):
                 stderr="sentinel-stderr",
             )
 
-        run_patcher = patch("controller_charm.subprocess.run", fake_run)
+        run_patcher = patch.object(machine_charm.subprocess, "run", fake_run)
         run_patcher.start()
         self.addCleanup(run_patcher.stop)
 
-        self.harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
+        self.harness = Harness(MachinesControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
         self.addCleanup(self.harness.cleanup)
         self.harness.begin()
         self.charm = self.harness.charm
@@ -4176,8 +4346,8 @@ class TestLocalRuntimeStaging(unittest.TestCase):
     ):
         """Create owner secrets as leader and publish the app join info."""
         with (
-            patch.object(JujuControllerCharm, "_reconcile_local_runtime_info"),
-            patch.object(JujuControllerCharm, "_reconcile_leader_ha_bootstrap_info"),
+            patch.object(MachinesControllerCharm, "_reconcile_local_runtime_info"),
+            patch.object(MachinesControllerCharm, "_reconcile_leader_ha_bootstrap_info"),
             patch(
                 "configchangesocket.ConfigChangeSocketClient.get_controller_agent_id",
                 return_value="0",
@@ -4304,7 +4474,7 @@ class TestLocalRuntimeStaging(unittest.TestCase):
             "phase": "admitted",
         }
         with (
-            patch.object(JujuControllerCharm, "_reconcile_local_runtime_info"),
+            patch.object(MachinesControllerCharm, "_reconcile_local_runtime_info"),
             patch(
                 "configchangesocket.ConfigChangeSocketClient.get_controller_agent_id",
                 return_value="0",
@@ -4375,7 +4545,7 @@ class TestLocalRuntimeStaging(unittest.TestCase):
         # even though the per-unit join info and join ID did not change.
         with (
             patch.object(JujuControllerCharm, "_update_bind_addresses"),
-            patch.object(JujuControllerCharm, "_reconcile_local_runtime_info"),
+            patch.object(MachinesControllerCharm, "_reconcile_local_runtime_info"),
         ):
             self.harness.update_relation_data(
                 relation.id, APP_NAME, {self.charm.HA_SHARED_MATERIAL_ID_KEY: "new-shared-id"}
@@ -4526,11 +4696,12 @@ class TestLocalRuntimeStaging(unittest.TestCase):
         relation = self._relation()
         self._seed_join_info(relation)
 
-        with patch(
-            "controller_charm.subprocess.run",
+        with patch.object(
+            machine_charm.subprocess,
+            "run",
             side_effect=subprocess.TimeoutExpired(
                 cmd=["snap", "run", "sentinel-staged-path"],
-                timeout=controller_charm._HA_INIT_TIMEOUT_SECONDS,
+                timeout=MachinesControllerCharm._HA_INIT_TIMEOUT_SECONDS,
             ),
         ):
             with self.assertRaises(HABootstrapInfoException) as cm:
@@ -4566,7 +4737,7 @@ class TestLocalRuntimeStaging(unittest.TestCase):
         self._seed_join_info(relation)
         self.init_result["returncode"] = 1
 
-        with patch("controller_charm.shutil.rmtree", side_effect=OSError("sentinel-path")):
+        with patch.object(machine_charm.shutil, "rmtree", side_effect=OSError("sentinel-path")):
             with self.assertRaises(HABootstrapInfoException) as cm:
                 self.charm._reconcile_local_runtime_info(relation)
 
@@ -4580,7 +4751,7 @@ class TestLocalRuntimeStaging(unittest.TestCase):
         relation = self._relation()
         self._seed_join_info(relation)
 
-        with patch("controller_charm.shutil.rmtree", side_effect=OSError("sentinel-path")):
+        with patch.object(machine_charm.shutil, "rmtree", side_effect=OSError("sentinel-path")):
             with self.assertRaises(HABootstrapInfoException) as cm:
                 self.charm._reconcile_local_runtime_info(relation)
 
@@ -4591,14 +4762,14 @@ class TestLocalRuntimeStaging(unittest.TestCase):
         self.assertNotIn("sentinel-path", str(cm.exception))
         self.assertNotIn(self.charm.HA_RUNTIME_INFO_KEY, relation.data[self.charm.unit])
 
-    def test_kubernetes_environment_is_noop(self):
+    def test_machine_staging_does_not_depend_on_pebble_environment(self):
         relation = self._relation()
         self._seed_join_info(relation)
         with patch.dict(os.environ, {"PEBBLE_SOCKET": "/tmp/pebble.sock"}):
             self.charm._reconcile_local_runtime_info(relation)
-        self.assertEqual(self.init_commands, [])
+        self.assertEqual(len(self.init_commands), 1)
         self.assertEqual(os.listdir(self.stage_root.name), [])
-        self.assertNotIn(self.charm.HA_RUNTIME_INFO_KEY, relation.data[self.charm.unit])
+        self.assertIn(self.charm.HA_RUNTIME_INFO_KEY, relation.data[self.charm.unit])
 
     def test_start_wiring_stages_local_runtime(self):
         relation = self._relation()
@@ -4658,13 +4829,16 @@ class TestRecoveryAndCleanup(unittest.TestCase):
             patcher = patch(f"controlsocket.ControlSocketClient.{method}")
             patcher.start()
             self.addCleanup(patcher.stop)
-        export_patcher = patch(
-            "controlsocket.ControlSocketClient.get_controller_bootstrap_info",
+        export_patcher = patch.object(
+            machine_charm.MachineControlSocketClient,
+            "get_controller_bootstrap_info",
             return_value=HA_EXPORT_INFO,
         )
         self.mock_export = export_patcher.start()
         self.addCleanup(export_patcher.stop)
-        admission_patcher = patch("controlsocket.ControlSocketClient.ensure_controller_node")
+        admission_patcher = patch.object(
+            machine_charm.MachineControlSocketClient, "ensure_controller_node"
+        )
         self.mock_admission = admission_patcher.start()
         self.addCleanup(admission_patcher.stop)
         for target in (
@@ -4678,7 +4852,7 @@ class TestRecoveryAndCleanup(unittest.TestCase):
         open_patcher.start()
         self.addCleanup(open_patcher.stop)
 
-        self.harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
+        self.harness = Harness(MachinesControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
         self.addCleanup(self.harness.cleanup)
         self.harness.begin()
         self.charm = self.harness.charm
@@ -4691,8 +4865,8 @@ class TestRecoveryAndCleanup(unittest.TestCase):
 
     def _publish(self, relation, updates):
         with (
-            patch.object(JujuControllerCharm, "_reconcile_leader_ha_bootstrap_info"),
-            patch.object(JujuControllerCharm, "_reconcile_local_runtime_info"),
+            patch.object(MachinesControllerCharm, "_reconcile_leader_ha_bootstrap_info"),
+            patch.object(MachinesControllerCharm, "_reconcile_local_runtime_info"),
             patch("ops.model.Model.get_binding"),
         ):
             self.harness.update_relation_data(relation.id, APP_NAME, updates)
@@ -4787,7 +4961,7 @@ class TestRecoveryAndCleanup(unittest.TestCase):
         }
         with (
             patch.object(JujuControllerCharm, "_update_bind_addresses"),
-            patch.object(JujuControllerCharm, "_reconcile_leader_ha_bootstrap_info"),
+            patch.object(MachinesControllerCharm, "_reconcile_leader_ha_bootstrap_info"),
         ):
             self.harness.update_relation_data(
                 relation.id, f"{APP_NAME}/1", {self.charm.HA_RUNTIME_INFO_KEY: json.dumps(ack)}
@@ -4863,7 +5037,7 @@ class TestRecoveryAndCleanup(unittest.TestCase):
         }
         with (
             patch.object(JujuControllerCharm, "_update_bind_addresses"),
-            patch.object(JujuControllerCharm, "_reconcile_leader_ha_bootstrap_info"),
+            patch.object(MachinesControllerCharm, "_reconcile_leader_ha_bootstrap_info"),
         ):
             self.harness.update_relation_data(
                 relation.id, f"{APP_NAME}/1", {self.charm.HA_RUNTIME_INFO_KEY: json.dumps(ack)}
@@ -5072,7 +5246,7 @@ class TestRecoveryAndCleanup(unittest.TestCase):
         self._publish(relation, {self.charm.HA_JOIN_INFO_KEY: join_info})
 
         with (
-            patch.object(JujuControllerCharm, "_ha_owner_secret") as mock_owner,
+            patch.object(MachinesControllerCharm, "_ha_owner_secret") as mock_owner,
             patch.object(JujuControllerCharm, "_update_bind_addresses") as mock_topology,
         ):
             self.charm._on_dbcluster_relation_departed(self._departed_event(relation))
@@ -5181,7 +5355,7 @@ class TestRecoveryAndCleanup(unittest.TestCase):
         )
         self.assertEqual(join_info_by_unit, {f"{APP_NAME}/1": dict(live_info, phase="admitted")})
 
-    def test_kubernetes_departure_cleanup_is_noop(self):
+    def test_machine_departure_cleanup_does_not_depend_on_pebble_environment(self):
         self.harness.set_leader(True)
         relation = self._relation([f"{APP_NAME}/1"])
         join, _ = self._seed_unit(1)
@@ -5196,9 +5370,14 @@ class TestRecoveryAndCleanup(unittest.TestCase):
             patch.object(JujuControllerCharm, "_update_bind_addresses") as mock_topology,
         ):
             self.charm._on_dbcluster_relation_departed(self._departed_event(relation, 1))
-        mock_remove.assert_not_called()
+        mock_remove.assert_called_once()
         mock_topology.assert_called_once()
-        self.assertEqual(relation.data[self.charm.app][self.charm.HA_JOIN_INFO_KEY], join_info)
+        self.assertEqual(
+            self.charm._ha_parse_join_info(
+                relation.data[self.charm.app][self.charm.HA_JOIN_INFO_KEY]
+            ),
+            {},
+        )
 
     def _assert_no_sentinel(self, values, surface):
         """Assert no export sentinel appears in any of the given strings."""
@@ -5215,11 +5394,15 @@ class TestRecoveryAndCleanup(unittest.TestCase):
 
         captured: list = []
         handler = RecordingHandler(captured)
-        controller_charm.logger.addHandler(handler)
-        original_level = controller_charm.logger.level
-        controller_charm.logger.setLevel(logging.DEBUG)
+        loggers = (controller_charm.logger, machine_charm.logger)
+        original_levels = [logger.level for logger in loggers]
+        for logger in loggers:
+            logger.addHandler(handler)
+            logger.setLevel(logging.DEBUG)
         try:
-            with patch.object(JujuControllerCharm, "_ha_generate_password", return_value=password):
+            with patch.object(
+                MachinesControllerCharm, "_ha_generate_password", return_value=password
+            ):
                 self.charm._reconcile_leader_ha_bootstrap_info(relation)
                 app_data = relation.data[self.charm.app]
                 self.assertIn(self.charm.HA_JOIN_INFO_KEY, app_data)
@@ -5227,8 +5410,9 @@ class TestRecoveryAndCleanup(unittest.TestCase):
                 begin_next_ha_hook(self.charm)
                 self.charm._reconcile_leader_ha_bootstrap_info(relation)
         finally:
-            controller_charm.logger.setLevel(original_level)
-            controller_charm.logger.removeHandler(handler)
+            for logger, original_level in zip(loggers, original_levels):
+                logger.setLevel(original_level)
+                logger.removeHandler(handler)
 
         app_data = relation.data[self.charm.app]
         self.assertIn(self.charm.HA_JOIN_INFO_KEY, app_data)
@@ -5266,12 +5450,10 @@ class TestRecoveryAndCleanup(unittest.TestCase):
         self.harness.trigger_secret_removal(unrelated.id, revision=1, label="unrelated-secret")
         self.assertEqual(self.harness.get_secret_revisions(unrelated.id), [1])
 
-        # Kubernetes never touches secret revisions.
-        with (
-            patch.dict(os.environ, {"PEBBLE_SOCKET": "/tmp/pebble.sock"}),
-            patch.object(
-                ops.charm.SecretRemoveEvent, "remove_revision", autospec=True
-            ) as mock_remove_revision,
-        ):
-            self.harness.trigger_secret_removal(unrelated.id, revision=1, label="unrelated-secret")
-        mock_remove_revision.assert_not_called()
+        # The selected artifact, not the ambient Pebble environment, owns HA.
+        shared.set_content(dict(SHARED_PAYLOAD, **{"ca-cert": "rotated-ca-cert"}))
+        with patch.dict(os.environ, {"PEBBLE_SOCKET": "/tmp/pebble.sock"}):
+            self.harness.trigger_secret_removal(
+                shared.id, revision=2, label=self.charm._ha_shared_secret_label()
+            )
+        self.assertEqual(self.harness.get_secret_revisions(shared.id), [3])

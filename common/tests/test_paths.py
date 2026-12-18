@@ -3,18 +3,17 @@
 
 """Verify the fixed topology paths declared by the artifact entry points.
 
-The common charm source owns all controller behaviour; the only
-topology-specific code is the pair of path classmethods in each entry point,
-plus the machine-only local snap installation that the machine entry point
-owns. These tests load the real entry point modules and check that they
-subclass the common charm, declare nothing beyond the expected names, and
-produce the documented paths.
+Both entry points subclass the common charm and supply fixed topology paths.
+The machine entry point also owns snap installation and machine HA. These
+tests load the real entry points and check their topology boundaries and paths.
 """
 
 import ast
 import importlib.util
 import pathlib
+import sys
 import unittest
+from functools import cache
 
 from controller_charm import JujuControllerCharm
 
@@ -42,26 +41,43 @@ EXPECTED_PATHS = {
         "data_dir": "/var/snap/jujud/common",
         "runtime_config_path": "/var/snap/jujud/current/runtime.conf",
         "own_names": {"_data_dir", "_runtime_config_path"} | MACHINE_SNAP_INSTALL_NAMES,
-        # The machine entry point owns the local snap installation: its
-        # imports and its two exception classes are part of that contract.
+        # Machine-only HA and snap installation dependencies live here.
         "module_names": {
             "main",
             "JujuControllerCharm",
+            "glob",
+            "json",
             "logging",
             "logger",
+            "os",
+            "secrets",
             "shlex",
             "shutil",
             "subprocess",
+            "sys",
             "tarfile",
             "tempfile",
             "Path",
+            "yaml",
+            "SecretRemoveEvent",
+            "ModelError",
+            "SecretNotFoundError",
+            "controlsocket",
+            "APIError",
+            "SocketConnectionError",
             "SnapCommandException",
             "SnapArchiveException",
+            "HAContractException",
+            "HABootstrapInfoException",
+            "MachineControlSocketClient",
             "MachinesControllerCharm",
         },
         "classes": [
             "SnapCommandException",
             "SnapArchiveException",
+            "HAContractException",
+            "HABootstrapInfoException",
+            "MachineControlSocketClient",
             "MachinesControllerCharm",
         ],
     },
@@ -76,11 +92,13 @@ EXPECTED_PATHS = {
 }
 
 
+@cache
 def load_entry_point_module(topology):
     """Load a topology entry point module from its source file."""
     path = REPO_ROOT / topology / "src" / "charm.py"
     spec = importlib.util.spec_from_file_location(f"{topology}_entry_point", path)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -145,7 +163,7 @@ class TopologyPathsTest(unittest.TestCase):
                     f"{expected['data_dir']}/controller.conf",
                 )
 
-    def test_entry_points_only_override_paths(self):
+    def test_entry_points_own_their_topology_behaviour(self):
         for topology, expected in EXPECTED_PATHS.items():
             with self.subTest(topology=topology):
                 charm_cls = load_entry_point_class(topology)
@@ -158,7 +176,16 @@ class TopologyPathsTest(unittest.TestCase):
                     for name in vars(charm_cls)
                     if not name.startswith("__") and name != "_abc_impl"
                 }
-                self.assertEqual(own_names, expected["own_names"])
+                if topology == "kubernetes":
+                    self.assertEqual(own_names, expected["own_names"])
+                    self.assertFalse(hasattr(charm_cls, "_reconcile_leader_ha_bootstrap_info"))
+                    self.assertFalse(hasattr(charm_cls, "_reconcile_local_runtime_info"))
+                    self.assertFalse(hasattr(charm_cls, "_on_secret_remove"))
+                else:
+                    self.assertTrue(expected["own_names"] <= own_names)
+                    self.assertIn("_reconcile_leader_ha_bootstrap_info", own_names)
+                    self.assertIn("_reconcile_local_runtime_info", own_names)
+                    self.assertIn("_on_secret_remove", own_names)
 
     def test_entry_point_modules_export_only_the_entry_surface(self):
         """The module namespace holds only the imports and declared classes."""
