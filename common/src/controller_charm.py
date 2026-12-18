@@ -67,18 +67,15 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
     # HA bootstrap-info coordination keys. Application data
     # on the dbcluster peer relation:
     HA_BOOTSTRAP_INFO_SECRET_KEY = "ha-bootstrap-info-secret"
-    HA_BOOTSTRAP_INFO_GENERATION_KEY = "ha-bootstrap-info-generation"
+    HA_SHARED_MATERIAL_ID_KEY = "ha-shared-material-id"
     HA_RUNTIME_API_PORT_KEY = "ha-runtime-api-port"
-    HA_JOIN_RECORDS_KEY = "ha-join-records"
-    # Older charm revisions read HA_JOIN_RECORDS_KEY and only understand
-    # admitted selections, so publish preparations separately.
-    HA_PREPARED_JOIN_RECORDS_KEY = "ha-prepared-join-records"
+    HA_JOIN_INFO_KEY = "ha-join-info"
     # A joining unit's acknowledgement, in its own databag:
     HA_RUNTIME_INFO_KEY = "ha-runtime-info"
 
-    # Exact secret payload and record key sets for the same contract.
+    # Exact secret payload and relation-data key sets for the same contract.
     HA_SHARED_PAYLOAD_KEYS = frozenset({
-        "bootstrap-info-generation",
+        "shared-material-id",
         "controller-uuid",
         "controller-model-uuid",
         "ca-cert",
@@ -87,25 +84,24 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         "controller-private-key",
     })
     HA_JOIN_PAYLOAD_KEYS = frozenset({
-        "join-generation",
+        "join-material-id",
         "unit-name",
         "controller-id",
         "controller-node-password",
-        "bootstrap-info-generation",
+        "shared-material-id",
     })
-    HA_JOIN_RECORD_KEYS = frozenset({
+    HA_JOIN_INFO_KEYS = frozenset({
         "controller-id",
         "join-secret",
-        "join-generation",
-        "bootstrap-info-generation",
+        "join-material-id",
         "phase",
     })
-    HA_ACK_PAYLOAD_KEYS = frozenset({"phase", "bootstrap-info-generation", "join-generation"})
+    HA_ACK_PAYLOAD_KEYS = frozenset({"phase", "shared-material-id", "join-material-id"})
     HA_PHASE_PREPARED = "prepared"
     HA_PHASE_ADMITTED = "admitted"
     HA_PHASE_RUNTIME_STAGED = "runtime-staged"
-    HA_PHASES = frozenset({HA_PHASE_ADMITTED, HA_PHASE_RUNTIME_STAGED})
-    HA_JOIN_PHASES = HA_PHASES | {HA_PHASE_PREPARED}
+    HA_JOIN_PHASES = frozenset({HA_PHASE_PREPARED, HA_PHASE_ADMITTED})
+    HA_ACK_PHASES = frozenset({HA_PHASE_ADMITTED, HA_PHASE_RUNTIME_STAGED})
 
     _stored = StoredState()
 
@@ -132,7 +128,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         # Juju can return secrets and relation data created earlier in the
         # current hook before either has been committed. Keep admission out of
         # that hook, including when several events are handled in one process.
-        self._ha_prepared_this_hook: set[str] = set()
+        self._ha_prepared_units_this_hook: set[str] = set()
         self._ha_shared_secret_created_this_hook = False
 
         self.charm_tracing_requirer = TracingEndpointRequirer(
@@ -585,7 +581,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
     # are strict, redacted parsers and thin lookups: they never mutate a
     # secret (no set_content), never write relation data, and never log
     # parsed content. Contract violations raise HAContractException with
-    # a message naming only the record/field class, never its value.
+    # a message naming only the data type or field, never its value.
     # ------------------------------------------------------------------
 
     def _ha_controller_id(self, unit_name: str) -> str:
@@ -616,8 +612,8 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         return secrets.token_urlsafe(32)
 
     @staticmethod
-    def _ha_generate_generation_id() -> str:
-        """Generate an opaque, unpredictable generation identifier."""
+    def _ha_generate_material_id() -> str:
+        """Generate an opaque identifier for shared or unit join material."""
         return secrets.token_urlsafe(16)
 
     def _ha_shared_secret_label(self) -> str:
@@ -631,16 +627,16 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         return f"{self.app.name}{self._HA_JOIN_LABEL_PREFIX}{unit_name.replace('/', '-')}"
 
     @staticmethod
-    def _ha_require_exact_fields(record, keys, record_name: str):
+    def _ha_require_exact_fields(data, keys, data_name: str):
         """Require a mapping with exactly keys, every value a non-empty string."""
-        if not isinstance(record, dict):
-            raise HAContractException(f"{record_name} is not a mapping")
-        if set(record) != set(keys):
-            raise HAContractException(f"{record_name} does not have the exact required fields")
+        if not isinstance(data, dict):
+            raise HAContractException(f"{data_name} is not a mapping")
+        if set(data) != set(keys):
+            raise HAContractException(f"{data_name} does not have the exact required fields")
         for key in keys:
-            value = record[key]
+            value = data[key]
             if not isinstance(value, str) or not value:
-                raise HAContractException(f"{record_name} field {key!r} is not a non-empty string")
+                raise HAContractException(f"{data_name} field {key!r} is not a non-empty string")
 
     @classmethod
     def _ha_validate_shared_payload(cls, content) -> None:
@@ -651,39 +647,37 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
 
     @classmethod
     def _ha_validate_join_payload(
-        cls, content, *, unit_name, controller_id, bootstrap_info_generation
+        cls, content, *, unit_name, controller_id, shared_material_id
     ) -> None:
-        """Validate the join secret payload against its selected record."""
+        """Validate the join secret against the unit and shared material."""
         cls._ha_require_exact_fields(content, cls.HA_JOIN_PAYLOAD_KEYS, "join payload")
         if content["unit-name"] != unit_name:
-            raise HAContractException("join payload unit name does not match its record")
+            raise HAContractException("join payload unit name does not match its join info")
         if content["controller-id"] != controller_id:
-            raise HAContractException("join payload controller ID does not match its record")
-        if content["bootstrap-info-generation"] != bootstrap_info_generation:
-            raise HAContractException(
-                "join payload bootstrap-info generation does not match its record"
-            )
+            raise HAContractException("join payload controller ID does not match its join info")
+        if content["shared-material-id"] != shared_material_id:
+            raise HAContractException("join payload shared material ID does not match")
 
     @staticmethod
-    def _ha_serialise_join_records(records) -> str:
-        """Serialise the join-record map deterministically (sorted keys)."""
-        return json.dumps(records, sort_keys=True)
+    def _ha_serialise_join_info(join_info_by_unit) -> str:
+        """Serialise the join info by unit deterministically (sorted keys)."""
+        return json.dumps(join_info_by_unit, sort_keys=True)
 
-    def _ha_parse_join_records(self, raw):
-        """Parse and strictly validate the ha-join-records relation data."""
+    def _ha_parse_join_info(self, raw):
+        """Parse and strictly validate the ha-join-info relation data."""
         try:
-            records = json.loads(raw)
+            join_info_by_unit = json.loads(raw)
         except (TypeError, ValueError):
-            raise HAContractException("join records are not valid JSON") from None
-        if not isinstance(records, dict):
-            raise HAContractException("join records are not a mapping keyed by unit name")
-        for unit_name, record in records.items():
-            self._ha_require_exact_fields(record, self.HA_JOIN_RECORD_KEYS, "join record")
-            if record["phase"] not in self.HA_JOIN_PHASES:
-                raise HAContractException("join record has an unknown phase")
-            if self._ha_controller_id(unit_name) != record["controller-id"]:
-                raise HAContractException("join record controller ID does not match its unit name")
-        return records
+            raise HAContractException("join info is not valid JSON") from None
+        if not isinstance(join_info_by_unit, dict):
+            raise HAContractException("join info is not a mapping keyed by unit name")
+        for unit_name, unit_join_info in join_info_by_unit.items():
+            self._ha_require_exact_fields(unit_join_info, self.HA_JOIN_INFO_KEYS, "unit join info")
+            if unit_join_info["phase"] not in self.HA_JOIN_PHASES:
+                raise HAContractException("unit join info has an unknown phase")
+            if self._ha_controller_id(unit_name) != unit_join_info["controller-id"]:
+                raise HAContractException("join info controller ID does not match its unit name")
+        return join_info_by_unit
 
     @classmethod
     def _ha_parse_runtime_ack(cls, raw):
@@ -695,30 +689,19 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         except (TypeError, ValueError):
             raise HAContractException("runtime acknowledgement is not valid JSON") from None
         cls._ha_require_exact_fields(ack, cls.HA_ACK_PAYLOAD_KEYS, "runtime acknowledgement")
-        if ack["phase"] not in cls.HA_PHASES:
+        if ack["phase"] not in cls.HA_ACK_PHASES:
             raise HAContractException("runtime acknowledgement has an unknown phase")
         return ack
 
-    @staticmethod
-    def _ha_selection(record) -> tuple[str, str, str]:
-        """Return the immutable selection tuple for a join record."""
+    @classmethod
+    def _ha_ack_matches_join_info(cls, ack, unit_join_info, shared_material_id) -> bool:
+        """Check that the unit staged the current shared and join material."""
         return (
-            record["bootstrap-info-generation"],
-            record["join-generation"],
-            record["controller-id"],
+            ack is not None
+            and ack["phase"] == cls.HA_PHASE_RUNTIME_STAGED
+            and ack["shared-material-id"] == shared_material_id
+            and ack["join-material-id"] == unit_join_info["join-material-id"]
         )
-
-    @classmethod
-    def _ha_ack_selection(cls, ack, controller_id: str) -> tuple[str, str, str]:
-        """Selection tuple for a unit acknowledgement paired with its controller ID."""
-        return (ack["bootstrap-info-generation"], ack["join-generation"], controller_id)
-
-    @classmethod
-    def _ha_ack_matches_selection(cls, ack, record) -> bool:
-        """True when the acknowledgement equals the record's selection."""
-        return ack is not None and cls._ha_ack_selection(
-            ack, record["controller-id"]
-        ) == cls._ha_selection(record)
 
     @staticmethod
     def _ha_parse_api_port(raw) -> int:
@@ -753,7 +736,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
     # HA bootstrap-info leader reconciliation. The machine
     # charm leader is the sole coordinator of shared bootstrap info and
     # immutable per-unit join identities. A successful hook commits each
-    # secret and its prepared record before another hook admits the node.
+    # secret and its prepared join info before another hook admits the node.
     # A failed admission never rotates a credential or creates a revision.
     # ------------------------------------------------------------------
 
@@ -785,9 +768,9 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
             return
 
         payload, api_port = self._ha_export_shared_values()
-        bootstrap_generation = self._reconcile_shared_bootstrap_secret(relation, payload, api_port)
-        self._reconcile_join_records(relation, bootstrap_generation)
-        self._ha_clean_stale_join_records(relation)
+        shared_material_id = self._reconcile_shared_bootstrap_secret(relation, payload, api_port)
+        self._reconcile_join_info(relation, shared_material_id)
+        self._ha_clean_stale_join_info(relation)
 
     def _ha_export_shared_values(self):
         """Export and validate the stable shared bootstrap-info values.
@@ -819,7 +802,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         }
         self._ha_require_exact_fields(
             payload,
-            self.HA_SHARED_PAYLOAD_KEYS - {"bootstrap-info-generation"},
+            self.HA_SHARED_PAYLOAD_KEYS - {"shared-material-id"},
             "exported bootstrap info",
         )
         api_port = exported["api_port"]
@@ -834,82 +817,66 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         return payload, api_port
 
     def _reconcile_shared_bootstrap_secret(self, relation, exported_payload, api_port):
-        """Create or validate the shared secret; publish the selection."""
+        """Create or validate the shared secret and publish its reference."""
         label = self._ha_shared_secret_label()
         try:
             secret = self._ha_owner_secret(label)
         except SecretNotFoundError:
-            generation = self._ha_generate_generation_id()
-            content = dict(exported_payload, **{"bootstrap-info-generation": generation})
+            shared_material_id = self._ha_generate_material_id()
+            content = dict(exported_payload, **{"shared-material-id": shared_material_id})
             self._ha_validate_shared_payload(content)
             secret = self._ha_create_owner_secret(label, content)
             self._ha_shared_secret_created_this_hook = True
         else:
             content = secret.get_content()
             self._ha_validate_shared_payload(content)
-            stable = {
-                key: value for key, value in content.items() if key != "bootstrap-info-generation"
-            }
+            stable = {key: value for key, value in content.items() if key != "shared-material-id"}
             if stable != exported_payload:
                 raise HABootstrapInfoException(
                     "shared bootstrap-info secret conflicts with exported controller state"
                 )
-            generation = content["bootstrap-info-generation"]
+            shared_material_id = content["shared-material-id"]
 
         relation.data[self.app].update({
             self.HA_BOOTSTRAP_INFO_SECRET_KEY: self._ha_secret_reference(secret),
-            self.HA_BOOTSTRAP_INFO_GENERATION_KEY: generation,
+            self.HA_SHARED_MATERIAL_ID_KEY: shared_material_id,
             self.HA_RUNTIME_API_PORT_KEY: str(api_port),
         })
-        return generation
+        return shared_material_id
 
-    def _reconcile_join_records(self, relation, bootstrap_generation):
+    def _reconcile_join_info(self, relation, shared_material_id):
         """Prepare secrets in one hook and admit their nodes in a later hook."""
         app_data = relation.data[self.app]
-        raw = app_data.get(self.HA_JOIN_RECORDS_KEY)
-        records = self._ha_parse_join_records(raw) if raw is not None else {}
-        preparations = self._ha_read_join_preparations(app_data)
-        ready, preparations_dirty = self._ha_prepare_join_candidates(
-            relation, records, preparations, bootstrap_generation
+        raw = app_data.get(self.HA_JOIN_INFO_KEY)
+        join_info_by_unit = self._ha_parse_join_info(raw) if raw is not None else {}
+        ready, join_info_changed = self._ha_prepare_join_candidates(
+            relation, join_info_by_unit, shared_material_id
         )
-        if preparations_dirty:
-            self._ha_write_join_preparations(app_data, preparations)
+        if join_info_changed:
+            self._ha_write_join_info(app_data, join_info_by_unit)
 
-        # A peer application-data change triggers another relation-changed
-        # hook on the leader. Until this whole hook commits, neither the
-        # prepared record nor its secret is a durable admission input.
-        if self._ha_prepared_this_hook or self._ha_shared_secret_created_this_hook:
+        # The peer application-data change triggers another relation-changed
+        # hook. Neither the prepared join info nor its secret is durable until
+        # this whole hook commits.
+        if self._ha_prepared_units_this_hook or self._ha_shared_secret_created_this_hook:
             return
 
-        records_dirty = False
+        join_info_changed = False
         for unit, previous, content in ready:
-            record = self._ha_admit_join_record(relation, unit, previous, content)
-            if records.get(unit.name) != record:
-                records[unit.name] = record
-                records_dirty = True
-            if unit.name in preparations:
-                del preparations[unit.name]
-                preparations_dirty = True
-        if records_dirty:
-            app_data[self.HA_JOIN_RECORDS_KEY] = self._ha_serialise_join_records(records)
-        if preparations_dirty:
-            self._ha_write_join_preparations(app_data, preparations)
+            unit_join_info = self._ha_admit_join_info(
+                relation, unit, previous, content, shared_material_id
+            )
+            if unit_join_info != previous:
+                join_info_by_unit[unit.name] = unit_join_info
+                join_info_changed = True
+        if join_info_changed:
+            self._ha_write_join_info(app_data, join_info_by_unit)
 
-    def _ha_read_join_preparations(self, app_data):
-        """Read and validate the separate pending selection map."""
-        raw_prepared = app_data.get(self.HA_PREPARED_JOIN_RECORDS_KEY)
-        if raw_prepared is None:
-            return {}
-        preparations = self._ha_parse_join_records(raw_prepared)
-        if any(record["phase"] != self.HA_PHASE_PREPARED for record in preparations.values()):
-            raise HAContractException("prepared join record has an invalid phase")
-        return preparations
-
-    def _ha_prepare_join_candidates(self, relation, records, preparations, bootstrap_generation):
-        """Ensure each live join candidate has a stable selection."""
+    def _ha_prepare_join_candidates(self, relation, join_info_by_unit, shared_material_id):
+        """Ensure each live join candidate has stable join info."""
         candidates = sorted(relation.units | {self.unit}, key=lambda unit: unit.name)
         ready = []
-        preparations_dirty = False
+        join_info_changed = False
         for unit in candidates:
             unit_name = unit.name
             controller_id = self._ha_controller_id(unit_name)
@@ -918,37 +885,24 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
             if controller_id == "0":
                 continue
 
-            previous = records.get(unit_name)
-            preparation = preparations.get(unit_name)
-            selected = previous if previous is not None else preparation
-            record, content = self._ha_prepare_join_record(
-                relation, unit, selected, bootstrap_generation
+            previous = join_info_by_unit.get(unit_name)
+            unit_join_info, content = self._ha_prepare_join_info(
+                relation, unit, previous, shared_material_id
             )
-            if record is None:
+            if unit_join_info is None:
                 continue
-            if previous is not None and preparation is not None:
-                # An older leader may have admitted the same selection while
-                # leaving our preparation behind. Never replace either secret.
-                self._ha_validate_join_record(preparation, previous)
-                del preparations[unit_name]
-                preparations_dirty = True
-            elif selected is None:
-                preparations[unit_name] = record
-                preparations_dirty = True
-            ready.append((unit, record, content))
-        return ready, preparations_dirty
+            if unit_join_info != previous:
+                join_info_by_unit[unit_name] = unit_join_info
+                join_info_changed = True
+            ready.append((unit, unit_join_info, content))
+        return ready, join_info_changed
 
-    def _ha_write_join_preparations(self, app_data, preparations):
-        """Publish pending selections separately from admitted join records."""
-        if preparations:
-            app_data[self.HA_PREPARED_JOIN_RECORDS_KEY] = self._ha_serialise_join_records(
-                preparations
-            )
-        else:
-            app_data.pop(self.HA_PREPARED_JOIN_RECORDS_KEY, None)
+    def _ha_write_join_info(self, app_data, join_info_by_unit):
+        """Publish prepared and admitted join info in the peer app data."""
+        app_data[self.HA_JOIN_INFO_KEY] = self._ha_serialise_join_info(join_info_by_unit)
 
-    def _ha_prepare_join_record(self, relation, unit, record, bootstrap_generation):
-        """Recover or create a join secret and its non-secret selection."""
+    def _ha_prepare_join_info(self, relation, unit, unit_join_info, shared_material_id):
+        """Recover or create a join secret and its non-secret join info."""
         unit_name = unit.name
         controller_id = self._ha_controller_id(unit_name)
         label = self._ha_join_secret_label(unit_name)
@@ -956,24 +910,24 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         try:
             secret = self._ha_owner_secret(label)
         except SecretNotFoundError:
-            if record is not None:
+            if unit_join_info is not None:
                 # A previously admitted node may still rely on the missing
                 # credential; silently generating another one is unsafe.
                 raise HABootstrapInfoException(
                     f"controller join secret missing for controller {controller_id}"
                 ) from None
             content = {
-                "join-generation": self._ha_generate_generation_id(),
+                "join-material-id": self._ha_generate_material_id(),
                 "unit-name": unit_name,
                 "controller-id": controller_id,
                 "controller-node-password": self._ha_generate_password(),
-                "bootstrap-info-generation": bootstrap_generation,
+                "shared-material-id": shared_material_id,
             }
             self._ha_validate_join_payload(
                 content,
                 unit_name=unit_name,
                 controller_id=controller_id,
-                bootstrap_info_generation=bootstrap_generation,
+                shared_material_id=shared_material_id,
             )
             secret = self._ha_create_owner_secret(label, content)
             created = True
@@ -983,60 +937,61 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
                 content,
                 unit_name=unit_name,
                 controller_id=controller_id,
-                bootstrap_info_generation=bootstrap_generation,
+                shared_material_id=shared_material_id,
             )
 
         expected = {
             "controller-id": controller_id,
             "join-secret": self._ha_secret_reference(secret),
-            "join-generation": content["join-generation"],
-            "bootstrap-info-generation": bootstrap_generation,
+            "join-material-id": content["join-material-id"],
             "phase": self.HA_PHASE_PREPARED,
         }
-        if record is not None:
-            self._ha_validate_join_record(record, expected)
-            return record, content
+        if unit_join_info is not None:
+            self._ha_validate_join_info(unit_join_info, expected)
+            return unit_join_info, content
 
-        # Preserve an already staged unit's immutable selection even if its
-        # relation record is missing. A new or hook-local secret cannot prove
+        # Preserve an already staged unit's material even if its join info is
+        # missing. A new or hook-local secret cannot prove
         # that an acknowledgement belongs to a previously admitted identity.
-        if not created and unit_name not in self._ha_prepared_this_hook:
+        if not created and unit_name not in self._ha_prepared_units_this_hook:
             ack = self._ha_parse_runtime_ack(relation.data[unit].get(self.HA_RUNTIME_INFO_KEY))
-            if not self._ha_shared_secret_created_this_hook and self._ha_ack_matches_selection(
-                ack, expected
+            if not self._ha_shared_secret_created_this_hook and self._ha_ack_matches_join_info(
+                ack, expected, shared_material_id
             ):
                 return None, content
 
-        self._ha_prepared_this_hook.add(unit_name)
+        self._ha_prepared_units_this_hook.add(unit_name)
         return expected, content
 
-    def _ha_validate_join_record(self, record, expected):
-        """Require a published selection to identify its owner secret."""
-        for key in ("controller-id", "join-generation", "bootstrap-info-generation"):
-            if record[key] != expected[key]:
-                raise HAContractException("join record does not match its owner secret")
-        if record["join-secret"] == expected["join-secret"]:
+    def _ha_validate_join_info(self, unit_join_info, expected):
+        """Require the published join info to identify its owner secret."""
+        for key in ("controller-id", "join-material-id"):
+            if unit_join_info[key] != expected[key]:
+                raise HAContractException("join info does not match its owner secret")
+        if unit_join_info["join-secret"] == expected["join-secret"]:
             return
 
         # Juju can represent the same local secret with a short or a
         # model-qualified URI. Resolve the published form before comparing.
         try:
-            reference = self._ha_consumer_secret(record["join-secret"]).get_info().id
+            reference = self._ha_consumer_secret(unit_join_info["join-secret"]).get_info().id
             expected_reference = self._ha_consumer_secret(expected["join-secret"]).get_info().id
         except ModelError:
-            raise HAContractException("join record does not match its owner secret") from None
+            raise HAContractException("join info does not match its owner secret") from None
         if reference != expected_reference:
-            raise HAContractException("join record does not match its owner secret")
+            raise HAContractException("join info does not match its owner secret")
 
-    def _ha_admit_join_record(self, relation, unit, record, content):
-        """Admit a previously prepared selection or preserve a healthy unit."""
+    def _ha_admit_join_info(self, relation, unit, unit_join_info, content, shared_material_id):
+        """Admit prepared join info or preserve a healthy unit."""
         ack = self._ha_parse_runtime_ack(relation.data[unit].get(self.HA_RUNTIME_INFO_KEY))
-        if record["phase"] != self.HA_PHASE_PREPARED and self._ha_ack_matches_selection(
-            ack, record
+        if unit_join_info["phase"] != self.HA_PHASE_PREPARED and self._ha_ack_matches_join_info(
+            ack, unit_join_info, shared_material_id
         ):
-            return record
-        self._ha_ensure_admission(record["controller-id"], content["controller-node-password"])
-        return dict(record, phase=self.HA_PHASE_ADMITTED)
+            return unit_join_info
+        self._ha_ensure_admission(
+            unit_join_info["controller-id"], content["controller-node-password"]
+        )
+        return dict(unit_join_info, phase=self.HA_PHASE_ADMITTED)
 
     def _ha_ensure_admission(self, controller_id, password):
         """Send the idempotent controller-node admission request."""
@@ -1066,7 +1021,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         return secret.id if secret.id is not None else secret.get_info().id
 
     # ------------------------------------------------------------------
-    # HA joining-unit local runtime staging. Consumes the selected
+    # HA joining-unit local runtime staging. Consumes the published
     # bootstrap info and stages the private tokenised runtime.conf
     # through jujud init; never starts a service or touches topology.
     # ------------------------------------------------------------------
@@ -1074,88 +1029,89 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
     _HA_STAGED_RUNTIME_CONF = "runtime.conf"
 
     def _reconcile_local_runtime_info(self, relation):
-        """Stage this unit's runtime.conf from its selected secrets.
+        """Stage this unit's runtime.conf from its join info and secrets.
 
         Safe for leaders and non-leaders. Returns on ordinary ordering
-        gaps (Kubernetes, no relation, or no admitted record for this unit). A
-        malformed or mismatched selection fails the hook with a redacted
-        contract error before any secret is fetched or file is written.
+        gaps (Kubernetes, no relation, or no admitted join info for this unit).
+        Malformed non-secret data fails before any secret is fetched;
+        mismatched secret data fails before a file is written.
         """
         if "PEBBLE_SOCKET" in os.environ or relation is None:
             return
 
-        selection, record, ack = self._ha_local_selection(relation)
-        if selection is None:
+        runtime_config_info, unit_join_info, ack = self._ha_local_join_info(relation)
+        if runtime_config_info is None:
             return
-        if self._ha_ack_matches_selection(ack, record):
+        if self._ha_ack_matches_join_info(
+            ack, unit_join_info, runtime_config_info["shared_material_id"]
+        ):
             return
 
-        shared = self._ha_consumer_secret(selection["shared_reference"]).get_content()
+        shared = self._ha_consumer_secret(runtime_config_info["shared_reference"]).get_content()
         self._ha_validate_shared_payload(shared)
-        if shared["bootstrap-info-generation"] != selection["generation"]:
-            raise HAContractException("shared secret generation does not match the selection")
+        if shared["shared-material-id"] != runtime_config_info["shared_material_id"]:
+            raise HAContractException("shared secret material ID does not match the application")
 
-        join = self._ha_consumer_secret(selection["join_reference"]).get_content()
+        join = self._ha_consumer_secret(runtime_config_info["join_reference"]).get_content()
         self._ha_validate_join_payload(
             join,
             unit_name=self.unit.name,
-            controller_id=selection["controller_id"],
-            bootstrap_info_generation=selection["generation"],
+            controller_id=runtime_config_info["controller_id"],
+            shared_material_id=runtime_config_info["shared_material_id"],
         )
-        if join["join-generation"] != selection["join_generation"]:
-            raise HAContractException("join secret generation does not match the selection")
+        if join["join-material-id"] != runtime_config_info["join_material_id"]:
+            raise HAContractException("join secret material ID does not match the join info")
 
-        self._ha_stage_runtime_conf(selection, shared, join)
+        self._ha_stage_runtime_conf(runtime_config_info, shared, join)
 
         # Acknowledge only after init and stage cleanup both succeeded.
         relation.data[self.unit][self.HA_RUNTIME_INFO_KEY] = json.dumps(
             {
                 "phase": self.HA_PHASE_RUNTIME_STAGED,
-                "bootstrap-info-generation": selection["generation"],
-                "join-generation": selection["join_generation"],
+                "shared-material-id": runtime_config_info["shared_material_id"],
+                "join-material-id": runtime_config_info["join_material_id"],
             },
             sort_keys=True,
         )
 
-    def _ha_local_selection(self, relation):
-        """Parse and validate the non-secret selection for this unit.
+    def _ha_local_join_info(self, relation):
+        """Parse and validate the non-secret join info for this unit.
 
-        Returns (selection, record, ack); (None, None, None) when this
-        unit has no admitted join record yet (including controller/0).
+        Returns (runtime_config_info, unit_join_info, ack); (None, None,
+        None) when this unit has no admitted join info yet (including
+        controller/0).
         """
         app_data = relation.data[self.app]
-        records_raw = app_data.get(self.HA_JOIN_RECORDS_KEY)
-        if records_raw is None:
+        raw = app_data.get(self.HA_JOIN_INFO_KEY)
+        if raw is None:
             return None, None, None
-        records = self._ha_parse_join_records(records_raw)
-        record = records.get(self.unit.name)
-        if record is None or record["phase"] == self.HA_PHASE_PREPARED:
+        join_info_by_unit = self._ha_parse_join_info(raw)
+        unit_join_info = join_info_by_unit.get(self.unit.name)
+        if unit_join_info is None or unit_join_info["phase"] == self.HA_PHASE_PREPARED:
             return None, None, None
 
         shared_reference = app_data.get(self.HA_BOOTSTRAP_INFO_SECRET_KEY)
-        generation = app_data.get(self.HA_BOOTSTRAP_INFO_GENERATION_KEY)
+        shared_material_id = app_data.get(self.HA_SHARED_MATERIAL_ID_KEY)
         port_raw = app_data.get(self.HA_RUNTIME_API_PORT_KEY)
-        if shared_reference is None or generation is None or port_raw is None:
+        if shared_reference is None or shared_material_id is None or port_raw is None:
             return None, None, None
 
         controller_id = self._ha_controller_id(self.unit.name)
-        if record["controller-id"] != controller_id:
-            raise HAContractException("join record controller ID does not match the local unit")
-        if record["bootstrap-info-generation"] != generation:
-            raise HAContractException("join record generation does not match the selection")
+        if unit_join_info["controller-id"] != controller_id:
+            raise HAContractException("join info controller ID does not match the local unit")
 
         ack = self._ha_parse_runtime_ack(relation.data[self.unit].get(self.HA_RUNTIME_INFO_KEY))
-        selection = {
+        runtime_config_info = {
             "controller_id": controller_id,
-            "generation": generation,
+            "shared_material_id": shared_material_id,
             "shared_reference": shared_reference,
-            "join_generation": record["join-generation"],
-            "join_reference": record["join-secret"],
+            "join_material_id": unit_join_info["join-material-id"],
+            "join_reference": unit_join_info["join-secret"],
             "api_port": self._ha_parse_api_port(port_raw),
         }
-        return selection, record, ack
+        return runtime_config_info, unit_join_info, ack
 
-    def _ha_stage_runtime_conf(self, selection, shared, join):
+    def _ha_stage_runtime_conf(self, runtime_config_info, shared, join):
         """Write the private staged runtime.conf and run jujud init.
 
         The staged YAML contains exactly the joining-controller values
@@ -1164,14 +1120,14 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         cleanup ran is swept here as well.
         """
         config = {
-            "controller-id": selection["controller_id"],
+            "controller-id": runtime_config_info["controller_id"],
             "controller-uuid": shared["controller-uuid"],
             "controller-model-uuid": shared["controller-model-uuid"],
             "data-dir": "@SNAP_DATA@",
             "log-dir": "@SNAP_COMMON@/logs",
             "socket-dir": "@SNAP_COMMON@/sockets",
             "shared-agent-dir": "@SNAP_COMMON@",
-            "api-port": selection["api_port"],
+            "api-port": runtime_config_info["api_port"],
             "agent-password": join["controller-node-password"],
             "ca-cert": shared["ca-cert"],
             "ca-private-key": shared["ca-private-key"],
@@ -1263,8 +1219,8 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
     # ------------------------------------------------------------------
     # HA leader recovery and departure cleanup. Leadership changes and
     # peer departures converge only the unfinished part of a join: an
-    # immutable completed selection is never touched, and a departed
-    # unit's join secret is removed before its selection records. Generic
+    # immutable completed join is never touched, and a departed unit's
+    # join secret is removed before its join info. Generic
     # controller-node/hash removal stays with Juju's removal flow.
     # ------------------------------------------------------------------
 
@@ -1309,59 +1265,48 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
             raise HABootstrapInfoException("failed to remove a controller join secret") from None
 
     def _ha_cleanup_departed_unit(self, relation, unit_name):
-        """Delete a departed unit's join secret, then its selection records.
+        """Delete a departed unit's join secret, then its join info.
 
-        The secret is removed first; a removal failure leaves the record
+        The secret is removed first; a removal failure leaves the join info
         in place so a successor leader can find and retry the cleanup.
         """
         if "PEBBLE_SOCKET" in os.environ or not self.unit.is_leader():
             return
         self._ha_remove_join_secret(unit_name)
         app_data = relation.data[self.app]
-        for key in (self.HA_JOIN_RECORDS_KEY, self.HA_PREPARED_JOIN_RECORDS_KEY):
-            raw = app_data.get(key)
-            if raw is None:
-                continue
-            records = self._ha_parse_join_records(raw)
-            if unit_name not in records:
-                continue
-            del records[unit_name]
-            if key == self.HA_PREPARED_JOIN_RECORDS_KEY:
-                self._ha_write_join_preparations(app_data, records)
-            else:
-                app_data[key] = self._ha_serialise_join_records(records)
+        raw = app_data.get(self.HA_JOIN_INFO_KEY)
+        if raw is None:
+            return
+        join_info_by_unit = self._ha_parse_join_info(raw)
+        if unit_name not in join_info_by_unit:
+            return
+        del join_info_by_unit[unit_name]
+        self._ha_write_join_info(app_data, join_info_by_unit)
 
-    def _ha_clean_stale_join_records(self, relation):
-        """Drop join records whose units are no longer live members.
+    def _ha_clean_stale_join_info(self, relation):
+        """Drop join info for units that are no longer live members.
 
         A successor leader uses this to clean up after a departed leader
-        that left persisted records behind: each stale unit's join
-        secret is removed (idempotently) before its records, and a
-        removal failure leaves every record in place for the next retry.
+        that left persisted join info behind: each stale unit's join
+        secret is removed (idempotently) before its join info, and a
+        removal failure leaves the info in place for the next retry.
         """
         if "PEBBLE_SOCKET" in os.environ or not self.unit.is_leader():
             return
         app_data = relation.data[self.app]
-        record_sets = {}
-        for key in (self.HA_JOIN_RECORDS_KEY, self.HA_PREPARED_JOIN_RECORDS_KEY):
-            raw = app_data.get(key)
-            if raw is not None:
-                record_sets[key] = self._ha_parse_join_records(raw)
+        raw = app_data.get(self.HA_JOIN_INFO_KEY)
+        if raw is None:
+            return
+        join_info_by_unit = self._ha_parse_join_info(raw)
         live = {unit.name for unit in relation.units} | {self.unit.name}
-        stale = sorted({name for records in record_sets.values() for name in records} - live)
+        stale = sorted(set(join_info_by_unit) - live)
         if not stale:
             return
         for unit_name in stale:
             self._ha_remove_join_secret(unit_name)
-        for key, records in record_sets.items():
-            if not any(unit_name in records for unit_name in stale):
-                continue
-            for unit_name in stale:
-                records.pop(unit_name, None)
-            if key == self.HA_PREPARED_JOIN_RECORDS_KEY:
-                self._ha_write_join_preparations(app_data, records)
-            else:
-                app_data[key] = self._ha_serialise_join_records(records)
+        for unit_name in stale:
+            del join_info_by_unit[unit_name]
+        self._ha_write_join_info(app_data, join_info_by_unit)
 
     def _on_tracing_relation_changed(self, event):
         if not self.charm_tracing_requirer.is_ready(event.relation):
@@ -1541,7 +1486,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         """Read a value (by key) from the runtime.conf file on disk.
 
         A joining unit stages its runtime.conf only after the leader
-        publishes its join record, so the file is legitimately absent on
+        publishes its join info, so the file is legitimately absent on
         such a unit until it is admitted. An unreadable file raises
         AgentConfException so that a hook collecting status reports a
         blocked status instead of failing the whole hook.
@@ -1879,15 +1824,15 @@ class AgentConfException(Exception):
 class HAContractException(Exception):
     """Raised when HA bootstrap-info contract data is malformed or mismatched.
 
-    The message identifies the record or field class only; it must never
-    include a private value from the rejected record.
+    The message identifies the data type or field only; it must never
+    include a private value from the rejected data.
     """
 
 
 class HABootstrapInfoException(Exception):
     """A redacted, actionable HA bootstrap-info reconciliation failure.
 
-    The message names the failed operation or record only; it never
+    The message names the failed operation or data type only; it never
     carries a private value, an exception body, or a chained traceback.
     """
 
