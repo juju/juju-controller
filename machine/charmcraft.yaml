@@ -80,7 +80,9 @@ parts:
     build-packages: [git]
     build-snaps: [astral-uv]
     # The common source has no src/charm.py; each artifact overlays its own
-    # minimal entry point onto the primed common tree.
+    # minimal entry point onto the primed common tree. The pack analysis
+    # imports the entry-point dependency chain and leaves its bytecode
+    # cache behind; the payload ships authored source only.
     override-prime: |
       craftctl default
       cp "$CRAFT_PROJECT_DIR/src/charm.py" "$CRAFT_PRIME/src/charm.py"

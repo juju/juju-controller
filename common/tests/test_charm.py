@@ -3,6 +3,7 @@
 
 import ipaddress
 import json
+import logging
 import os
 import pathlib
 import stat
@@ -35,6 +36,7 @@ from ops.model import (
 )
 from ops.testing import Harness
 
+import controller_charm
 from controller_charm import (
     AgentConfException,
     HABootstrapInfoException,
@@ -2900,6 +2902,17 @@ class MockBinding:
         self.network = MockNetwork(addresses)
 
 
+class RecordingHandler(logging.Handler):
+    """Capture formatted log records so tests can assert redaction."""
+
+    def __init__(self, messages: list):
+        super().__init__()
+        self.messages = messages
+
+    def emit(self, record):
+        self.messages.append(self.format(record))
+
+
 SHARED_PAYLOAD = {
     "bootstrap-info-generation": "sentinel-bootstrap-generation",
     "controller-uuid": "sentinel-controller-uuid",
@@ -3246,6 +3259,15 @@ class TestHABootstrapInfoReconciliation(unittest.TestCase):
         self.assertTrue(content["bootstrap-info-generation"])
 
         app_data = relation.data[self.charm.app]
+        # The published selection is exactly the three non-secret keys.
+        self.assertEqual(
+            set(app_data),
+            {
+                self.charm.HA_BOOTSTRAP_INFO_SECRET_KEY,
+                self.charm.HA_BOOTSTRAP_INFO_GENERATION_KEY,
+                self.charm.HA_RUNTIME_API_PORT_KEY,
+            },
+        )
         self.assertEqual(app_data[self.charm.HA_BOOTSTRAP_INFO_SECRET_KEY], secret.get_info().id)
         self.assertEqual(
             app_data[self.charm.HA_BOOTSTRAP_INFO_GENERATION_KEY],
@@ -3700,10 +3722,19 @@ class TestLocalRuntimeStaging(unittest.TestCase):
     def test_leader_local_fetch_preserves_owner_labels(self):
         relation = self._relation()
         self._seed_selection(relation)
-        self.harness.set_leader(True)
-        self.charm._reconcile_local_runtime_info(relation)
+        model = self.charm.model
 
+        # Leadership fires leader_elected, whose local reconcile performs
+        # both consumer fetches for the (leader) local unit.
+        with patch.object(Model, "get_secret", Mock(wraps=model.get_secret)) as get_secret:
+            self.harness.set_leader(True)
+
+        # Every consumer fetch passes the reference only, never a label.
+        self.assertEqual(get_secret.call_count, 2)
+        for call in get_secret.call_args_list:
+            self.assertEqual(set(call.kwargs), {"id"})
         self.assertEqual(len(self.init_commands), 1)
+        # The deterministic owner labels remain retrievable afterwards.
         self.assertEqual(
             self.charm._ha_owner_secret(self.charm._ha_shared_secret_label()).get_content(),
             SHARED_PAYLOAD,
@@ -4135,6 +4166,36 @@ class TestRecoveryAndCleanup(unittest.TestCase):
         mock_remove.assert_not_called()
         mock_topology.assert_called_once()
         self.assertEqual(relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY], records)
+
+    def _assert_no_sentinel(self, values, surface):
+        """Assert no export sentinel appears in any of the given strings."""
+        for value in values:
+            for sentinel in HA_EXPORT_INFO.values():
+                if isinstance(sentinel, str):
+                    self.assertNotIn(sentinel, value, f"private value in {surface}")
+
+    def test_private_sentinels_absent_from_relation_data_and_logs(self):
+        """No private export value reaches any databag or charm log record."""
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+
+        captured: list = []
+        handler = RecordingHandler(captured)
+        controller_charm.logger.addHandler(handler)
+        original_level = controller_charm.logger.level
+        controller_charm.logger.setLevel(logging.DEBUG)
+        try:
+            self.charm._reconcile_leader_ha_bootstrap_info(relation)
+        finally:
+            controller_charm.logger.setLevel(original_level)
+            controller_charm.logger.removeHandler(handler)
+
+        app_data = relation.data[self.charm.app]
+        self.assertIn(self.charm.HA_JOIN_RECORDS_KEY, app_data)
+        self._assert_no_sentinel(app_data.values(), "application data")
+        for unit in relation.units:
+            self._assert_no_sentinel(relation.data[unit].values(), "a peer databag")
+        self._assert_no_sentinel(captured, "charm log record")
 
     def test_secret_remove_retires_only_notified_revision(self):
         self.harness.set_leader(True)
