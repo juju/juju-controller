@@ -1,6 +1,7 @@
 # Copyright 2021 Canonical Ltd.
 # Licensed under the GPLv3, see LICENSE file for details.
 
+import errno
 import ipaddress
 import json
 import logging
@@ -1860,6 +1861,37 @@ class TestCharm(unittest.TestCase):
             ),
         )
 
+    @patch(
+        "builtins.open",
+        side_effect=FileNotFoundError(errno.ENOENT, "No such file or directory"),
+    )
+    def test_runtime_conf_missing_is_agent_conf_exception(self, _):
+        # A joining unit has no runtime.conf until it stages one from its
+        # join record; the missing file must surface as the same typed
+        # agent-configuration error as a missing key, never an OSError.
+        with self.assertRaisesRegex(AgentConfException, "runtime.conf not readable"):
+            self.harness.charm.api_port()
+
+    @patch(
+        "builtins.open",
+        side_effect=FileNotFoundError(errno.ENOENT, "No such file or directory"),
+    )
+    def test_collect_status_survives_missing_runtime_conf(self, _):
+        # collect-unit-status runs at the end of every hook, install
+        # included, so a freshly added unit whose runtime.conf is not
+        # staged yet must report a blocked status instead of crashing
+        # the hook and wedging the unit before it joins the peer
+        # relation.
+        harness = self.harness
+        harness.evaluate_status()
+        self.assertEqual(
+            harness.charm.unit.status,
+            BlockedStatus(
+                "cannot read controller API port from agent configuration: "
+                "runtime.conf not readable: [Errno 2] No such file or directory"
+            ),
+        )
+
     @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf_ipv4)
     def test_apiaddresses_ipv4(self, _):
         self.assertEqual(self.harness.charm.api_port(), 17070)
@@ -1933,6 +1965,113 @@ class TestCharm(unittest.TestCase):
         harness.evaluate_status()
         self.assertIsInstance(harness.charm.unit.status, BlockedStatus)
         mock_reload_config.assert_called_once()
+
+    @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf)
+    @patch("configchangesocket.ConfigChangeSocketClient.get_controller_agent_id")
+    @patch("ops.model.Model.get_binding")
+    @patch("configchangesocket.ConfigChangeSocketClient.reload_config")
+    def test_dbcluster_relation_changed_before_workload_start_defers_bind_publication(
+        self, mock_reload_config, mock_get_binding, mock_get_agent_id, _open
+    ):
+        # A joining unit's controller workload is not started yet, so
+        # its config-change socket does not exist. The relation-changed
+        # hook must run to completion: the bind publication defers, the
+        # configuration file update still applies without a reload
+        # request, and the local staging reconcile keeps its turn.
+        harness = self.harness
+        mock_get_binding.return_value = MockBinding(["192.168.1.17"])
+
+        relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
+        absent_socket = SocketConnectionError(
+            FileNotFoundError(errno.ENOENT, "No such file or directory")
+        )
+        mock_get_agent_id.side_effect = absent_socket
+        mock_reload_config.side_effect = absent_socket
+
+        with patch.object(JujuControllerCharm, "_reconcile_local_runtime_info") as mock_stage:
+            harness.update_relation_data(
+                relation_id,
+                f"{APP_NAME}/1",
+                {"db-bind-address": "192.168.1.100", "agent-id": "9"},
+            )
+        mock_stage.assert_called_once()
+
+        unit_data = harness.get_relation_data(relation_id, f"{APP_NAME}/0")
+        self.assertNotIn("db-bind-address", unit_data)
+        self.assertNotIn("agent-id", unit_data)
+        # The config file write ran; only the reload request was
+        # skipped, because no workload is listening to serve it.
+        self.assertEqual(mock_reload_config.call_count, 1)
+        self.assertEqual(harness.charm._stored.all_bind_addresses, {})
+
+    @patch("configchangesocket.ConfigChangeSocketClient.get_controller_agent_id")
+    @patch("ops.model.Model.get_binding")
+    def test_dbcluster_relation_changed_stale_config_socket_fails(
+        self, mock_get_binding, mock_get_agent_id
+    ):
+        # A socket that exists but refuses connections is a real error
+        # for a unit whose workload should be running: the hook must
+        # fail and Juju's retry is the convergence mechanism.
+        harness = self.harness
+        mock_get_binding.return_value = MockBinding(["192.168.1.17"])
+
+        relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
+        mock_get_agent_id.side_effect = SocketConnectionError(
+            ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+        )
+
+        with self.assertRaises(SocketConnectionError):
+            harness.update_relation_data(
+                relation_id, f"{APP_NAME}/1", {"db-bind-address": "192.168.1.100"}
+            )
+
+    @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf)
+    @patch("configchangesocket.ConfigChangeSocketClient.get_controller_agent_id")
+    @patch("ops.model.Model.get_binding")
+    @patch("configchangesocket.ConfigChangeSocketClient.reload_config")
+    def test_config_reload_stale_socket_fails(
+        self, mock_reload_config, mock_get_binding, mock_get_agent_id, _open
+    ):
+        # The publication succeeded, so the unit expects its workload to
+        # be running; a refused reload request is a real error and must
+        # fail the hook rather than pass silently.
+        harness = self.harness
+        mock_get_binding.return_value = MockBinding(["192.168.1.17"])
+        mock_get_agent_id.return_value = "0"
+        mock_reload_config.side_effect = SocketConnectionError(
+            ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+        )
+
+        relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
+
+        with self.assertRaises(SocketConnectionError):
+            harness.update_relation_data(
+                relation_id, f"{APP_NAME}/1", {"db-bind-address": "192.168.1.100"}
+            )
+
+    def test_config_socket_absent_discriminates_socket_errors(self):
+        # Only a missing socket file means the workload is not started;
+        # every other connection failure is a real error.
+        absent = SocketConnectionError(
+            FileNotFoundError(errno.ENOENT, "No such file or directory")
+        )
+        stale = SocketConnectionError(
+            ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+        )
+        forbidden = SocketConnectionError(PermissionError(errno.EACCES, "Permission denied"))
+        reasonless = SocketConnectionError("socket unavailable")
+        charm = self.harness.charm
+        self.assertTrue(charm._config_socket_absent(absent))
+        for error, case in (
+            (stale, "stale socket"),
+            (forbidden, "forbidden socket"),
+            (reasonless, "non-OSError reason"),
+        ):
+            with self.subTest(case=case):
+                self.assertFalse(charm._config_socket_absent(error))
 
     @patch("configchangesocket.ConfigChangeSocketClient.get_controller_agent_id")
     @patch("builtins.open", new_callable=mock_open)
