@@ -7,9 +7,10 @@ Ensure that the following documents have been read:
 
 If guidance conflicts, Juju Hook Lifecycle rules take precedence.
 
-The controller charm has a single source tree under `common/`. The `machine/`
-and `kubernetes/` directories contain only their Charmcraft descriptors, which
-pack the common source.
+The controller charms share source and libraries under `common/`. Each
+topology descriptor packs that source and overlays its own `src/charm.py`
+entry point. Machine-only snap installation and HA lifecycle code belong in
+`machine/src/charm.py`.
 
 ## Setup
 

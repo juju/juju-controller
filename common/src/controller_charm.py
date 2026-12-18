@@ -34,6 +34,7 @@ from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus, Relation
 import configchangesocket
 import controlsocket
 from unixsocket import APIError
+from unixsocket import ConnectionError as SocketConnectionError
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
     ALL_BIND_ADDRS_KEY = "db-bind-addresses"
     AGENT_ID_KEY = "agent-id"
 
+    _control_socket_client_class = controlsocket.ControlSocketClient
     _stored = StoredState()
 
     @classmethod
@@ -99,7 +101,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         # TODO (manadart 2024-03-05): Get these at need.
         # No need to instantiate them for every invocation.
         sockets_dir = self._sockets_dir()
-        self._control_socket = controlsocket.ControlSocketClient(
+        self._control_socket = self._control_socket_client_class(
             socket_path=os.path.join(sockets_dir, "control.socket")
         )
         self._config_change_socket = configchangesocket.ConfigChangeSocketClient(
@@ -585,7 +587,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         """Set a db bind address for Dqlite in relation data, if we can
         determine a unique one from the relation's bound space.
 
-        Returns the db bind address.
+        Returns the db bind address, or None when publication must wait.
         """
         try:
             ips = [str(ip) for ip in self.model.get_binding(relation).network.ingress_addresses]
@@ -606,10 +608,27 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
                 "multiple possible DB bind addresses;set a suitable cluster network binding"
             )
 
+        try:
+            agent_id = self._controller_agent_id()
+        except SocketConnectionError as e:
+            if not self._config_socket_absent(e):
+                raise
+            # The controller workload is not running yet, so there is
+            # no config-change socket and no agent ID to publish with
+            # the bind address. Publishing the address alone would
+            # leave the leader's aggregate with a bind address and no
+            # key, so wait for a relation event from the running
+            # workload instead of failing the hook.
+            logger.info(
+                "config-change socket unavailable; deferring dbcluster bind "
+                "address publication until the controller workload is running"
+            )
+            return None
+
         logger.info("setting DB bind address: %s", ip)
         relation.data[self.unit].update({
             self.DB_BIND_ADDR_KEY: ip,
-            self.AGENT_ID_KEY: self._controller_agent_id(),
+            self.AGENT_ID_KEY: agent_id,
         })
         return ip
 
@@ -648,10 +667,20 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         return self._controller_runtime_config("ca-cert")
 
     def _controller_runtime_config(self, key: str):
-        """Read a value (by key) from the runtime.conf file on disk."""
-        with open(self._runtime_config_path()) as runtime_conf_file:
-            runtime_conf = yaml.safe_load(runtime_conf_file) or {}
-            return runtime_conf.get(key)
+        """Read a value (by key) from the runtime.conf file on disk.
+
+        A joining unit stages its runtime.conf only after the leader
+        publishes its join info, so the file is legitimately absent on
+        such a unit until it is admitted. An unreadable file raises
+        AgentConfException so that a hook collecting status reports a
+        blocked status instead of failing the whole hook.
+        """
+        try:
+            with open(self._runtime_config_path()) as runtime_conf_file:
+                runtime_conf = yaml.safe_load(runtime_conf_file) or {}
+        except OSError as e:
+            raise AgentConfException(f"runtime.conf not readable: {e}") from None
+        return runtime_conf.get(key)
 
     @classmethod
     def _controller_config_path(cls) -> str:
@@ -665,8 +694,33 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         return self._config_change_socket.get_controller_agent_id()
 
     def _request_config_reload(self):
-        """Send a reload request to the config reload socket."""
-        self._config_change_socket.reload_config()
+        """Send a reload request to the config reload socket.
+
+        A unit whose controller workload is not started yet has no
+        socket to answer the reload request: the written configuration
+        file applies when the workload starts, so the reload is skipped
+        rather than failing the hook. Any other connection failure
+        still fails the hook.
+        """
+        try:
+            self._config_change_socket.reload_config()
+        except SocketConnectionError as e:
+            if not self._config_socket_absent(e):
+                raise
+            logger.info(
+                "config-change socket unavailable; the controller "
+                "configuration file update applies at workload start"
+            )
+
+    @staticmethod
+    def _config_socket_absent(error: SocketConnectionError) -> bool:
+        """True when a socket error means the config-change socket file
+        does not exist: the ordinary state of a controller workload that
+        is not started yet. Any other connection failure is a real
+        error and must fail the hook.
+        """
+        reason = error.args[0] if error.args else None
+        return isinstance(reason, FileNotFoundError)
 
     @staticmethod
     def _endpoint_requires_ca_cert(endpoint: str | None) -> bool:
