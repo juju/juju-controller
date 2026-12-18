@@ -8,6 +8,7 @@ import logging
 import os
 import pathlib
 import stat
+import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -2027,6 +2028,32 @@ class TestCharm(unittest.TestCase):
                 relation_id, f"{APP_NAME}/1", {"db-bind-address": "192.168.1.100"}
             )
 
+    @patch.object(JujuControllerCharm, "_update_bind_addresses")
+    @patch.object(JujuControllerCharm, "_reconcile_local_runtime_info")
+    @patch.object(JujuControllerCharm, "_reconcile_leader_ha_bootstrap_info")
+    def test_dbcluster_relation_changed_invokes_ha_reconcilers(
+        self, leader_reconcile, local_reconcile, _update_bind
+    ):
+        # relation-changed is a retry trigger for both HA reconcilers:
+        # after an incomplete join, the event must re-run the leader
+        # bootstrap-info reconciliation and the local runtime staging
+        # with the changed relation.
+        harness = self.harness
+        relation_id = harness.add_relation("dbcluster", harness.charm.app.name)
+        harness.add_relation_unit(relation_id, f"{APP_NAME}/1")
+        leader_reconcile.reset_mock()
+        local_reconcile.reset_mock()
+
+        harness.update_relation_data(
+            relation_id, f"{APP_NAME}/1", {"db-bind-address": "192.168.1.100"}
+        )
+
+        leader_reconcile.assert_called_once()
+        local_reconcile.assert_called_once()
+        relation = leader_reconcile.call_args.args[0]
+        self.assertIs(relation, local_reconcile.call_args.args[0])
+        self.assertEqual(relation.name, "dbcluster")
+
     @patch("builtins.open", new_callable=mock_open, read_data=runtime_conf)
     @patch("configchangesocket.ConfigChangeSocketClient.get_controller_agent_id")
     @patch("ops.model.Model.get_binding")
@@ -3648,7 +3675,15 @@ class TestLocalRuntimeStaging(unittest.TestCase):
         self.init_result = {"returncode": 0}
 
         def fake_run(command, **kwargs):
-            self.assertEqual(kwargs, {"capture_output": True, "text": True, "check": False})
+            self.assertEqual(
+                kwargs,
+                {
+                    "capture_output": True,
+                    "text": True,
+                    "check": False,
+                    "timeout": controller_charm._HA_INIT_TIMEOUT_SECONDS,
+                },
+            )
             self.init_commands.append(command)
             staged_dir = command[-1]
             conf = os.path.join(staged_dir, "runtime.conf")
@@ -3898,6 +3933,75 @@ class TestLocalRuntimeStaging(unittest.TestCase):
         self.assertNotIn("sentinel-stderr", str(cm.exception))
         self.assertNotIn(self.stage_root.name, str(cm.exception))
         self.assertEqual(os.listdir(self.stage_root.name), [])
+        self.assertNotIn(self.charm.HA_RUNTIME_INFO_KEY, relation.data[self.charm.unit])
+
+    def test_init_timeout_is_redacted_and_leaves_no_ack(self):
+        relation = self._relation()
+        self._seed_selection(relation)
+
+        with patch(
+            "controller_charm.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(
+                cmd=["snap", "run", "sentinel-staged-path"],
+                timeout=controller_charm._HA_INIT_TIMEOUT_SECONDS,
+            ),
+        ):
+            with self.assertRaises(HABootstrapInfoException) as cm:
+                self.charm._reconcile_local_runtime_info(relation)
+
+        self.assertEqual(str(cm.exception), "controller-join init command timed out")
+        # The timeout exception carries the command line; it must not
+        # reach the hook error.
+        self.assertNotIn("sentinel-staged-path", str(cm.exception))
+        self.assertEqual(os.listdir(self.stage_root.name), [])
+        self.assertNotIn(self.charm.HA_RUNTIME_INFO_KEY, relation.data[self.charm.unit])
+
+    def test_stale_stage_dirs_are_swept_before_staging(self):
+        relation = self._relation()
+        self._seed_selection(relation)
+        corpse = os.path.join(self.stage_root.name, "jujud-init-corpse")
+        os.makedirs(corpse)
+        with open(os.path.join(corpse, "runtime.conf"), "w") as corpse_file:
+            corpse_file.write("sentinel-corpse")
+
+        self.charm._reconcile_local_runtime_info(relation)
+
+        # The corpse from a killed hook is gone, the fresh stage ran and
+        # was cleaned up, and the acknowledgement is written.
+        self.assertFalse(os.path.exists(corpse))
+        self.assertEqual(len(self.init_commands), 1)
+        self.assertEqual(os.listdir(self.stage_root.name), [])
+        ack = json.loads(relation.data[self.charm.unit][self.charm.HA_RUNTIME_INFO_KEY])
+        self.assertEqual(ack["phase"], "runtime-staged")
+
+    def test_cleanup_failure_after_init_failure_preserves_init_error(self):
+        relation = self._relation()
+        self._seed_selection(relation)
+        self.init_result["returncode"] = 1
+
+        with patch("controller_charm.shutil.rmtree", side_effect=OSError("sentinel-path")):
+            with self.assertRaises(HABootstrapInfoException) as cm:
+                self.charm._reconcile_local_runtime_info(relation)
+
+        # The init exit status is the actionable error; the cleanup
+        # failure does not replace it.
+        self.assertEqual(str(cm.exception), "controller-join init failed with exit status 1")
+        self.assertNotIn("sentinel-path", str(cm.exception))
+        self.assertNotIn(self.charm.HA_RUNTIME_INFO_KEY, relation.data[self.charm.unit])
+
+    def test_cleanup_failure_on_success_fails_hook_without_ack(self):
+        relation = self._relation()
+        self._seed_selection(relation)
+
+        with patch("controller_charm.shutil.rmtree", side_effect=OSError("sentinel-path")):
+            with self.assertRaises(HABootstrapInfoException) as cm:
+                self.charm._reconcile_local_runtime_info(relation)
+
+        self.assertEqual(
+            str(cm.exception),
+            "failed to remove the runtime configuration staging directory",
+        )
+        self.assertNotIn("sentinel-path", str(cm.exception))
         self.assertNotIn(self.charm.HA_RUNTIME_INFO_KEY, relation.data[self.charm.unit])
 
     def test_kubernetes_environment_is_noop(self):

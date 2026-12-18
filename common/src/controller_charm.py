@@ -3,12 +3,14 @@
 # Licensed under the GPLv3, see LICENSE file for details.
 
 import abc
+import glob
 import json
 import logging
 import os
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.parse
 from pathlib import Path
@@ -44,9 +46,15 @@ from ops.model import (
 
 import configchangesocket
 import controlsocket
-from unixsocket import APIError, ConnectionError
+from unixsocket import APIError
+from unixsocket import ConnectionError as SocketConnectionError
 
 logger = logging.getLogger(__name__)
+
+# Bound on the controller-join jujud.init hand-off: a wedged snap run is
+# killed here, well before Juju's own hook timeout, so the staging
+# cleanup always runs and no stage directory is left behind.
+_HA_INIT_TIMEOUT_SECONDS = 60
 
 
 class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
@@ -783,7 +791,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
             raise HABootstrapInfoException(
                 "controller bootstrap info export failed: control socket rejected the request"
             ) from None
-        except ConnectionError:
+        except SocketConnectionError:
             raise HABootstrapInfoException(
                 "controller bootstrap info export failed: local control socket unavailable"
             ) from None
@@ -897,7 +905,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
             # A completed local runtime staging for this exact selection
             # means the unit is healthy: do not admit again and do not
             # rewrite its record.
-            databag = relation.data[self.unit if unit is self.unit else unit]
+            databag = relation.data[unit]
             ack = self._ha_parse_runtime_ack(databag.get(self.HA_RUNTIME_INFO_KEY))
             if self._ha_ack_matches_selection(ack, record):
                 continue
@@ -921,7 +929,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
             raise HABootstrapInfoException(
                 f"controller node admission failed for controller {controller_id}"
             ) from None
-        except ConnectionError:
+        except SocketConnectionError:
             raise HABootstrapInfoException(
                 "controller node admission failed: local control socket unavailable"
             ) from None
@@ -1031,6 +1039,8 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
 
         The staged YAML contains exactly the joining-controller values
         and is removed before this method returns, success or failure.
+        A stage directory left behind by a hook that died before its
+        cleanup ran is swept here as well.
         """
         config = {
             "controller-id": selection["controller_id"],
@@ -1047,8 +1057,13 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
             "controller-cert": shared["controller-cert"],
             "controller-private-key": shared["controller-private-key"],
         }
-        staged_dir = tempfile.mkdtemp(prefix="jujud-init-", dir=self._data_dir())
+        self._ha_sweep_stale_stage_dirs()
+        staged_dir = None
         try:
+            staged_dir = tempfile.mkdtemp(prefix="jujud-init-", dir=self._data_dir())
+            # mkdtemp always creates the directory 0700; the explicit
+            # chmod re-asserts the staging contract's mode rather than
+            # relying on the process environment.
             os.chmod(staged_dir, 0o700)
             path = os.path.join(staged_dir, self._HA_STAGED_RUNTIME_CONF)
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1061,18 +1076,45 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
                     f"controller-join init failed with exit status {result.returncode}"
                 )
         except OSError:
-            # Filesystem, subprocess creation, or YAML write failure: the
-            # path may be private, so the message stays generic.
+            # Filesystem or YAML-write failure: the path may be private,
+            # so the message stays generic.
             raise HABootstrapInfoException(
                 "staging the local runtime configuration failed"
             ) from None
         finally:
+            in_flight = sys.exc_info()[0] is not None
+            if staged_dir is not None:
+                try:
+                    shutil.rmtree(staged_dir)
+                except OSError:
+                    if not in_flight:
+                        # The cleanup failure is the only failure, so it
+                        # must fail the hook: no acknowledgement is
+                        # written while a stage directory remains.
+                        raise HABootstrapInfoException(
+                            "failed to remove the runtime configuration staging directory"
+                        ) from None
+                    # Another error is already propagating and is the
+                    # actionable one; the leftover directory is swept by
+                    # the next reconciliation.
+                    logger.error(
+                        "failed to remove the runtime configuration staging "
+                        "directory; it will be removed on the next reconciliation"
+                    )
+
+    def _ha_sweep_stale_stage_dirs(self):
+        """Remove stage directories left behind by hooks that died.
+
+        Staging is serial per unit, so every jujud-init-* directory below
+        the shared snap area is a corpse from a hook that was killed
+        before its cleanup could run. Removal is best effort: a corpse
+        that cannot be removed now is retried by the next reconciliation.
+        """
+        for path in glob.glob(os.path.join(self._data_dir(), "jujud-init-*")):
             try:
-                shutil.rmtree(staged_dir)
+                shutil.rmtree(path)
             except OSError:
-                raise HABootstrapInfoException(
-                    "failed to remove the runtime configuration staging directory"
-                ) from None
+                continue
 
     @staticmethod
     def _ha_run_init(staged_dir):
@@ -1083,7 +1125,13 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=_HA_INIT_TIMEOUT_SECONDS,
             )
+        except subprocess.TimeoutExpired:
+            # The child is killed and reaped by subprocess.run on
+            # timeout; the redacted message names the operation only,
+            # never the captured output or the staged path.
+            raise HABootstrapInfoException("controller-join init command timed out") from None
         except OSError:
             # e.g. the snap command is missing; never include the OS error
             # text, which may embed the staged path.
@@ -1302,7 +1350,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
 
         try:
             agent_id = self._controller_agent_id()
-        except ConnectionError as e:
+        except SocketConnectionError as e:
             if not self._config_socket_absent(e):
                 raise
             # The controller workload is not running yet, so there is
@@ -1396,7 +1444,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         """
         try:
             self._config_change_socket.reload_config()
-        except ConnectionError as e:
+        except SocketConnectionError as e:
             if not self._config_socket_absent(e):
                 raise
             logger.info(
@@ -1405,7 +1453,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
             )
 
     @staticmethod
-    def _config_socket_absent(error: ConnectionError) -> bool:
+    def _config_socket_absent(error: SocketConnectionError) -> bool:
         """True when a socket error means the config-change socket file
         does not exist: the ordinary state of a controller workload that
         is not started yet. Any other connection failure is a real
