@@ -5,8 +5,10 @@ import ipaddress
 import json
 import os
 import pathlib
+import stat
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, mock_open, patch
 
 import yaml
@@ -3440,3 +3442,306 @@ class TestHABootstrapInfoReconciliation(unittest.TestCase):
         self.assertEqual(relation.data[self.charm.app], {})
         with self.assertRaises(SecretNotFoundError):
             self.charm._ha_owner_secret(self.charm._ha_shared_secret_label())
+
+
+class TestLocalRuntimeStaging(unittest.TestCase):
+    """Joining-unit runtime staging tests."""
+
+    def setUp(self):
+        for method in (
+            "set_charm_tracing_config",
+            "set_workload_tracing_config",
+            "set_loki_endpoint",
+        ):
+            patcher = patch(f"controlsocket.ControlSocketClient.{method}")
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        leader_reconcile_patcher = patch.object(
+            JujuControllerCharm, "_reconcile_leader_ha_bootstrap_info"
+        )
+        leader_reconcile_patcher.start()
+        self.addCleanup(leader_reconcile_patcher.stop)
+        for target in (
+            "configchangesocket.ConfigChangeSocketClient.get_controller_agent_id",
+            "configchangesocket.ConfigChangeSocketClient.reload_config",
+        ):
+            patcher = patch(target, return_value="0")
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        open_patcher = patch("builtins.open", mock_open(read_data=agent_conf))
+        open_patcher.start()
+        self.addCleanup(open_patcher.stop)
+
+        self.stage_root = tempfile.TemporaryDirectory()
+        self.addCleanup(self.stage_root.cleanup)
+        data_dir_patcher = patch.object(
+            FixedPathControllerCharm, "_data_dir", classmethod(lambda cls: self.stage_root.name)
+        )
+        data_dir_patcher.start()
+        self.addCleanup(data_dir_patcher.stop)
+
+        self.init_commands = []
+        self.staged_state = {}
+        self.init_result = {"returncode": 0}
+
+        def fake_run(command, **kwargs):
+            self.assertEqual(kwargs, {"capture_output": True, "text": True, "check": False})
+            self.init_commands.append(command)
+            staged_dir = command[-1]
+            conf = os.path.join(staged_dir, "runtime.conf")
+            fd = os.open(conf, os.O_RDONLY)
+            with os.fdopen(fd) as staged_file:
+                self.staged_state["yaml"] = yaml.safe_load(staged_file)
+            self.staged_state["dir_mode"] = stat.S_IMODE(os.stat(staged_dir).st_mode)
+            self.staged_state["file_mode"] = stat.S_IMODE(os.stat(conf).st_mode)
+            return SimpleNamespace(
+                returncode=self.init_result["returncode"],
+                stdout="sentinel-stdout",
+                stderr="sentinel-stderr",
+            )
+
+        run_patcher = patch("controller_charm.subprocess.run", fake_run)
+        run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+
+        self.harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
+        self.addCleanup(self.harness.cleanup)
+        self.harness.begin()
+        self.charm = self.harness.charm
+
+    def _relation(self):
+        relation_id = self.harness.add_relation("dbcluster", APP_NAME)
+        return self.harness.model.get_relation("dbcluster", relation_id)
+
+    def _seed_selection(self, relation, record_override=None):
+        """Create owner secrets as leader and publish the app selection."""
+        with (
+            patch.object(JujuControllerCharm, "_reconcile_local_runtime_info"),
+            patch.object(JujuControllerCharm, "_reconcile_leader_ha_bootstrap_info"),
+            patch(
+                "configchangesocket.ConfigChangeSocketClient.get_controller_agent_id",
+                return_value="0",
+            ),
+            patch("configchangesocket.ConfigChangeSocketClient.reload_config"),
+            patch("builtins.open", mock_open(read_data=agent_conf)),
+        ):
+            self.harness.set_leader(True)
+            shared = self.charm._ha_create_owner_secret(
+                self.charm._ha_shared_secret_label(), dict(SHARED_PAYLOAD)
+            )
+            join_content = dict(
+                JOIN_PAYLOAD, **{"unit-name": self.charm.unit.name, "controller-id": "0"}
+            )
+            join = self.charm._ha_create_owner_secret(
+                self.charm._ha_join_secret_label(self.charm.unit.name), join_content
+            )
+            record = {
+                "controller-id": "0",
+                "join-secret": join.id,
+                "join-generation": join_content["join-generation"],
+                "bootstrap-info-generation": SHARED_PAYLOAD["bootstrap-info-generation"],
+                "phase": "admitted",
+            }
+            if record_override:
+                record.update(record_override)
+            self.harness.update_relation_data(
+                relation.id,
+                APP_NAME,
+                {
+                    self.charm.HA_BOOTSTRAP_INFO_SECRET_KEY: shared.id,
+                    self.charm.HA_BOOTSTRAP_INFO_GENERATION_KEY: SHARED_PAYLOAD[
+                        "bootstrap-info-generation"
+                    ],
+                    self.charm.HA_RUNTIME_API_PORT_KEY: "17070",
+                    self.charm.HA_JOIN_RECORDS_KEY: self.charm._ha_serialise_join_records({
+                        self.charm.unit.name: record
+                    }),
+                },
+            )
+            self.harness.set_leader(False)
+        return shared, join_content, record
+
+    def test_missing_selection_is_noop(self):
+        relation = self._relation()
+        model = self.charm.model
+        with patch.object(Model, "get_secret", Mock(wraps=model.get_secret)) as get_secret:
+            self.charm._reconcile_local_runtime_info(relation)
+        get_secret.assert_not_called()
+        self.assertEqual(self.init_commands, [])
+        self.assertEqual(os.listdir(self.stage_root.name), [])
+        self.assertNotIn(self.charm.HA_RUNTIME_INFO_KEY, relation.data[self.charm.unit])
+
+    def test_partial_publication_is_a_silent_gap(self):
+        relation = self._relation()
+        record = {
+            "controller-id": "0",
+            "join-secret": "secret:missing-shared-keys",
+            "join-generation": "sentinel-join-generation",
+            "bootstrap-info-generation": SHARED_PAYLOAD["bootstrap-info-generation"],
+            "phase": "admitted",
+        }
+        with (
+            patch.object(JujuControllerCharm, "_reconcile_local_runtime_info"),
+            patch(
+                "configchangesocket.ConfigChangeSocketClient.get_controller_agent_id",
+                return_value="0",
+            ),
+            patch("configchangesocket.ConfigChangeSocketClient.reload_config"),
+        ):
+            self.harness.update_relation_data(
+                relation.id,
+                APP_NAME,
+                {self.charm.HA_JOIN_RECORDS_KEY: json.dumps({self.charm.unit.name: record})},
+            )
+        self.charm._reconcile_local_runtime_info(relation)
+        self.assertEqual(self.init_commands, [])
+        self.assertEqual(os.listdir(self.stage_root.name), [])
+        self.assertNotIn(self.charm.HA_RUNTIME_INFO_KEY, relation.data[self.charm.unit])
+
+    def test_mismatched_selection_fails_before_staging(self):
+        for override, case in (
+            ({"controller-id": "9"}, "controller id mismatch"),
+            ({"bootstrap-info-generation": "other"}, "generation mismatch"),
+            ({"join-generation": "other"}, "join generation mismatch"),
+        ):
+            with self.subTest(case=case):
+                relation = self._relation()
+                self._seed_selection(relation, record_override=override)
+                with self.assertRaises(HAContractException):
+                    self.charm._reconcile_local_runtime_info(relation)
+                self.assertEqual(self.init_commands, [])
+                self.assertEqual(os.listdir(self.stage_root.name), [])
+                self.assertNotIn(self.charm.HA_RUNTIME_INFO_KEY, relation.data[self.charm.unit])
+
+    def test_matching_acknowledgement_skips_fetch_and_replay(self):
+        relation = self._relation()
+        _, join_content, _ = self._seed_selection(relation)
+        ack = {
+            "phase": "runtime-staged",
+            "bootstrap-info-generation": SHARED_PAYLOAD["bootstrap-info-generation"],
+            "join-generation": join_content["join-generation"],
+        }
+        model = self.charm.model
+        # Writing the ack fires relation-changed, whose handler must skip
+        # the healthy unit; the direct call below proves the same.
+        with patch.object(Model, "get_secret", Mock(wraps=model.get_secret)) as get_secret:
+            self.harness.update_relation_data(
+                relation.id,
+                self.charm.unit.name,
+                {self.charm.HA_RUNTIME_INFO_KEY: json.dumps(ack)},
+            )
+            self.charm._reconcile_local_runtime_info(relation)
+        get_secret.assert_not_called()
+        self.assertEqual(self.init_commands, [])
+        self.assertEqual(os.listdir(self.stage_root.name), [])
+
+    def test_valid_selection_stages_tokenised_config_and_acks(self):
+        relation = self._relation()
+        _, join_content, _ = self._seed_selection(relation)
+        model = self.charm.model
+
+        with patch.object(Model, "get_secret", Mock(wraps=model.get_secret)) as get_secret:
+            self.charm._reconcile_local_runtime_info(relation)
+
+        self.assertEqual(get_secret.call_count, 2)
+        for call in get_secret.call_args_list:
+            self.assertEqual(set(call.kwargs), {"id"})
+
+        self.assertEqual(len(self.init_commands), 1)
+        command = self.init_commands[0]
+        self.assertEqual(command[:4], ["snap", "run", "jujud.init", "--mode=controller-join"])
+        staged_dir = command[4]
+        self.assertTrue(staged_dir.startswith(os.path.join(self.stage_root.name, "")))
+        self.assertEqual(self.staged_state["dir_mode"], 0o700)
+        self.assertEqual(self.staged_state["file_mode"], 0o600)
+
+        staged = self.staged_state["yaml"]
+        self.assertEqual(
+            set(staged),
+            {
+                "controller-id",
+                "controller-uuid",
+                "controller-model-uuid",
+                "data-dir",
+                "log-dir",
+                "socket-dir",
+                "shared-agent-dir",
+                "api-port",
+                "agent-password",
+                "ca-cert",
+                "ca-private-key",
+                "controller-cert",
+                "controller-private-key",
+            },
+        )
+        self.assertEqual(staged["controller-id"], "0")
+        self.assertEqual(staged["api-port"], 17070)
+        self.assertEqual(staged["data-dir"], "@SNAP_DATA@")
+        self.assertEqual(staged["log-dir"], "@SNAP_COMMON@/logs")
+        self.assertEqual(staged["socket-dir"], "@SNAP_COMMON@/sockets")
+        self.assertEqual(staged["shared-agent-dir"], "@SNAP_COMMON@")
+        self.assertEqual(staged["agent-password"], join_content["controller-node-password"])
+        self.assertEqual(staged["ca-cert"], SHARED_PAYLOAD["ca-cert"])
+
+        # The stage directory is removed; only the ack is published.
+        self.assertEqual(os.listdir(self.stage_root.name), [])
+        expected_ack = {
+            "phase": "runtime-staged",
+            "bootstrap-info-generation": SHARED_PAYLOAD["bootstrap-info-generation"],
+            "join-generation": JOIN_PAYLOAD["join-generation"],
+        }
+        self.assertEqual(
+            json.loads(relation.data[self.charm.unit][self.charm.HA_RUNTIME_INFO_KEY]),
+            expected_ack,
+        )
+
+    def test_leader_local_fetch_preserves_owner_labels(self):
+        relation = self._relation()
+        self._seed_selection(relation)
+        self.harness.set_leader(True)
+        self.charm._reconcile_local_runtime_info(relation)
+
+        self.assertEqual(len(self.init_commands), 1)
+        self.assertEqual(
+            self.charm._ha_owner_secret(self.charm._ha_shared_secret_label()).get_content(),
+            SHARED_PAYLOAD,
+        )
+        self.assertEqual(
+            self.charm._ha_owner_secret(
+                self.charm._ha_join_secret_label(self.charm.unit.name)
+            ).get_content()["unit-name"],
+            self.charm.unit.name,
+        )
+
+    def test_init_failure_is_redacted_and_leaves_no_ack(self):
+        relation = self._relation()
+        self._seed_selection(relation)
+        self.init_result["returncode"] = 1
+
+        with self.assertRaises(HABootstrapInfoException) as cm:
+            self.charm._reconcile_local_runtime_info(relation)
+
+        self.assertEqual(str(cm.exception), "controller-join init failed with exit status 1")
+        self.assertNotIn("sentinel-stdout", str(cm.exception))
+        self.assertNotIn("sentinel-stderr", str(cm.exception))
+        self.assertNotIn(self.stage_root.name, str(cm.exception))
+        self.assertEqual(os.listdir(self.stage_root.name), [])
+        self.assertNotIn(self.charm.HA_RUNTIME_INFO_KEY, relation.data[self.charm.unit])
+
+    def test_kubernetes_environment_is_noop(self):
+        relation = self._relation()
+        self._seed_selection(relation)
+        with patch.dict(os.environ, {"PEBBLE_SOCKET": "/tmp/pebble.sock"}):
+            self.charm._reconcile_local_runtime_info(relation)
+        self.assertEqual(self.init_commands, [])
+        self.assertEqual(os.listdir(self.stage_root.name), [])
+        self.assertNotIn(self.charm.HA_RUNTIME_INFO_KEY, relation.data[self.charm.unit])
+
+    def test_start_wiring_stages_local_runtime(self):
+        relation = self._relation()
+        self._seed_selection(relation)
+
+        self.harness.charm.on.start.emit()
+        self.assertEqual(len(self.init_commands), 1)
+        ack = json.loads(relation.data[self.charm.unit][self.charm.HA_RUNTIME_INFO_KEY])
+        self.assertEqual(ack["phase"], "runtime-staged")

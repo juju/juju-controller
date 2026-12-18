@@ -7,6 +7,9 @@ import json
 import logging
 import os
 import secrets
+import shutil
+import subprocess
+import tempfile
 import urllib.parse
 from pathlib import Path
 
@@ -267,13 +270,17 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         open(file_path, "a").close()
 
     def _on_start(self, _):
+        for relation in self.model.relations["dbcluster"]:
+            self._reconcile_local_runtime_info(relation)
         self.unit.status = ActiveStatus()
 
     def _on_leader_elected(self, _event: LeaderElectedEvent):
         # Bootstrap-info recovery must run on every leadership change,
-        # independently of the optional S3 branch below.
+        # independently of the optional S3 branch below. The local
+        # runtime staging covers the newly elected unit's own state.
         for relation in self.model.relations["dbcluster"]:
             self._reconcile_leader_ha_bootstrap_info(relation)
+            self._reconcile_local_runtime_info(relation)
 
         self._update_charm_tracing_config()
         self._update_workload_tracing_config()
@@ -521,6 +528,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         relation = event.relation
         self._update_bind_addresses(relation)
         self._reconcile_leader_ha_bootstrap_info(relation)
+        self._reconcile_local_runtime_info(relation)
 
     def _on_dbcluster_relation_departed(self, event):
         # A departing unit receives this event once for each remaining peer.
@@ -908,6 +916,161 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         their owner metadata.
         """
         return secret.id if secret.id is not None else secret.get_info().id
+
+    # ------------------------------------------------------------------
+    # HA joining-unit local runtime staging. Consumes the selected
+    # bootstrap info and stages the private tokenised runtime.conf
+    # through jujud init; never starts a service or touches topology.
+    # ------------------------------------------------------------------
+
+    _HA_STAGED_RUNTIME_CONF = "runtime.conf"
+
+    def _reconcile_local_runtime_info(self, relation):
+        """Stage this unit's runtime.conf from its selected secrets.
+
+        Safe for leaders and non-leaders. Returns on ordinary ordering
+        gaps (Kubernetes, no relation, no record for this unit). A
+        malformed or mismatched selection fails the hook with a redacted
+        contract error before any secret is fetched or file is written.
+        """
+        if "PEBBLE_SOCKET" in os.environ or relation is None:
+            return
+
+        selection, record, ack = self._ha_local_selection(relation)
+        if selection is None:
+            return
+        if self._ha_ack_matches_selection(ack, record):
+            return
+
+        shared = self._ha_consumer_secret(selection["shared_reference"]).get_content()
+        self._ha_validate_shared_payload(shared)
+        if shared["bootstrap-info-generation"] != selection["generation"]:
+            raise HAContractException("shared secret generation does not match the selection")
+
+        join = self._ha_consumer_secret(selection["join_reference"]).get_content()
+        self._ha_validate_join_payload(
+            join,
+            unit_name=self.unit.name,
+            controller_id=selection["controller_id"],
+            bootstrap_info_generation=selection["generation"],
+        )
+        if join["join-generation"] != selection["join_generation"]:
+            raise HAContractException("join secret generation does not match the selection")
+
+        self._ha_stage_runtime_conf(selection, shared, join)
+
+        # Acknowledge only after init and stage cleanup both succeeded.
+        relation.data[self.unit][self.HA_RUNTIME_INFO_KEY] = json.dumps(
+            {
+                "phase": self.HA_PHASE_RUNTIME_STAGED,
+                "bootstrap-info-generation": selection["generation"],
+                "join-generation": selection["join_generation"],
+            },
+            sort_keys=True,
+        )
+
+    def _ha_local_selection(self, relation):
+        """Parse and validate the non-secret selection for this unit.
+
+        Returns (selection, record, ack); (None, None, None) when this
+        unit has no published join record yet (including controller/0).
+        """
+        app_data = relation.data[self.app]
+        records_raw = app_data.get(self.HA_JOIN_RECORDS_KEY)
+        if records_raw is None:
+            return None, None, None
+        records = self._ha_parse_join_records(records_raw)
+        record = records.get(self.unit.name)
+        if record is None:
+            return None, None, None
+
+        shared_reference = app_data.get(self.HA_BOOTSTRAP_INFO_SECRET_KEY)
+        generation = app_data.get(self.HA_BOOTSTRAP_INFO_GENERATION_KEY)
+        port_raw = app_data.get(self.HA_RUNTIME_API_PORT_KEY)
+        if shared_reference is None or generation is None or port_raw is None:
+            return None, None, None
+
+        controller_id = self._ha_controller_id(self.unit.name)
+        if record["controller-id"] != controller_id:
+            raise HAContractException("join record controller ID does not match the local unit")
+        if record["bootstrap-info-generation"] != generation:
+            raise HAContractException("join record generation does not match the selection")
+
+        ack = self._ha_parse_runtime_ack(relation.data[self.unit].get(self.HA_RUNTIME_INFO_KEY))
+        selection = {
+            "controller_id": controller_id,
+            "generation": generation,
+            "shared_reference": shared_reference,
+            "join_generation": record["join-generation"],
+            "join_reference": record["join-secret"],
+            "api_port": self._ha_parse_api_port(port_raw),
+        }
+        return selection, record, ack
+
+    def _ha_stage_runtime_conf(self, selection, shared, join):
+        """Write the private staged runtime.conf and run jujud init.
+
+        The staged YAML contains exactly the joining-controller values
+        and is removed before this method returns, success or failure.
+        """
+        config = {
+            "controller-id": selection["controller_id"],
+            "controller-uuid": shared["controller-uuid"],
+            "controller-model-uuid": shared["controller-model-uuid"],
+            "data-dir": "@SNAP_DATA@",
+            "log-dir": "@SNAP_COMMON@/logs",
+            "socket-dir": "@SNAP_COMMON@/sockets",
+            "shared-agent-dir": "@SNAP_COMMON@",
+            "api-port": selection["api_port"],
+            "agent-password": join["controller-node-password"],
+            "ca-cert": shared["ca-cert"],
+            "ca-private-key": shared["ca-private-key"],
+            "controller-cert": shared["controller-cert"],
+            "controller-private-key": shared["controller-private-key"],
+        }
+        staged_dir = tempfile.mkdtemp(prefix="jujud-init-", dir=self._data_dir())
+        try:
+            os.chmod(staged_dir, 0o700)
+            path = os.path.join(staged_dir, self._HA_STAGED_RUNTIME_CONF)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as staged_file:
+                yaml.safe_dump(config, staged_file, default_flow_style=False)
+
+            result = self._ha_run_init(staged_dir)
+            if result.returncode != 0:
+                raise HABootstrapInfoException(
+                    f"controller-join init failed with exit status {result.returncode}"
+                )
+        except OSError:
+            # Filesystem, subprocess creation, or YAML write failure: the
+            # path may be private, so the message stays generic.
+            raise HABootstrapInfoException(
+                "staging the local runtime configuration failed"
+            ) from None
+        finally:
+            try:
+                shutil.rmtree(staged_dir)
+            except OSError:
+                raise HABootstrapInfoException(
+                    "failed to remove the runtime configuration staging directory"
+                ) from None
+
+    @staticmethod
+    def _ha_run_init(staged_dir):
+        """Run the controller-join jujud init hand-off without a shell."""
+        try:
+            return subprocess.run(
+                ["snap", "run", "jujud.init", "--mode=controller-join", staged_dir],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            # e.g. the snap command is missing; never include the OS error
+            # text, which may embed the staged path.
+            raise HABootstrapInfoException(
+                "failed to run the controller-join init command"
+            ) from None
 
     def _on_tracing_relation_changed(self, event):
         if not self.charm_tracing_requirer.is_ready(event.relation):
