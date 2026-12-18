@@ -30,9 +30,17 @@ from ops.charm import (
     CollectStatusEvent,
     InstallEvent,
     LeaderElectedEvent,
+    SecretRemoveEvent,
 )
 from ops.framework import StoredState
-from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus, Relation, SecretNotFoundError
+from ops.model import (
+    ActiveStatus,
+    BlockedStatus,
+    MaintenanceStatus,
+    ModelError,
+    Relation,
+    SecretNotFoundError,
+)
 
 import configchangesocket
 import controlsocket
@@ -199,6 +207,10 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         self.framework.observe(
             self.on.dbcluster_relation_departed, self._on_dbcluster_relation_departed
         )
+
+        # Secret-remove events are observed to retire only the notified
+        # obsolete revision of an owned HA bootstrap-info/join secret.
+        self.framework.observe(self.on.secret_remove, self._on_secret_remove)
 
         # Tracing relation events are observed to maintain the current tracing
         # endpoint information in the charm's stored state, and to apply it to
@@ -533,10 +545,14 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
     def _on_dbcluster_relation_departed(self, event):
         # A departing unit receives this event once for each remaining peer.
         # It must not publish an aggregate from its shrinking view of the
-        # relation.
+        # relation, and must not attempt application secret management
+        # while it is leaving.
         if event.departing_unit == self.unit:
             return
-        self._update_bind_addresses(event.relation)
+        relation = event.relation
+        self._update_bind_addresses(relation)
+        if event.departing_unit is not None:
+            self._ha_cleanup_departed_unit(relation, event.departing_unit.name)
 
     def _on_dbcluster_leader_elected(self, _event):
         for relation in self.model.relations["dbcluster"]:
@@ -589,9 +605,11 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         """Deterministic owner label for the shared bootstrap-info secret."""
         return f"{self.app.name}-ha-v1-bootstrap-info"
 
+    _HA_JOIN_LABEL_PREFIX = "-ha-v1-join-"
+
     def _ha_join_secret_label(self, unit_name: str) -> str:
         """Deterministic owner label for a unit's join secret."""
-        return f"{self.app.name}-ha-v1-join-{unit_name.replace('/', '-')}"
+        return f"{self.app.name}{self._HA_JOIN_LABEL_PREFIX}{unit_name.replace('/', '-')}"
 
     @staticmethod
     def _ha_require_exact_fields(record, keys, record_name: str):
@@ -750,6 +768,7 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
         payload, api_port = self._ha_export_shared_values()
         bootstrap_generation = self._reconcile_shared_bootstrap_secret(relation, payload, api_port)
         self._reconcile_join_records(relation, bootstrap_generation)
+        self._ha_clean_stale_join_records(relation)
 
     def _ha_export_shared_values(self):
         """Export and validate the stable shared bootstrap-info values.
@@ -1071,6 +1090,99 @@ class JujuControllerCharm(CharmBase, metaclass=abc.ABCMeta):
             raise HABootstrapInfoException(
                 "failed to run the controller-join init command"
             ) from None
+
+    # ------------------------------------------------------------------
+    # HA leader recovery and departure cleanup. Leadership changes and
+    # peer departures converge only the unfinished part of a join: an
+    # immutable completed selection is never touched, and a departed
+    # unit's join secret is removed before its record. Generic
+    # controller-node/hash removal stays with Juju's removal flow.
+    # ------------------------------------------------------------------
+
+    def _on_secret_remove(self, event: SecretRemoveEvent):
+        """Remove only the notified obsolete revision of an owned HA secret.
+
+        No rotation policy exists in this slice: normal reconciliation
+        never creates a new revision, so this only ever retires the
+        single revision Juju reports as obsolete. Unrelated labels are
+        ignored, and no secret content or metadata is logged.
+        """
+        if "PEBBLE_SOCKET" in os.environ:
+            return
+        if not self._ha_is_owned_secret_label(event.secret.label):
+            return
+        try:
+            event.remove_revision()
+        except SecretNotFoundError:
+            # The revision is already gone: an idempotent outcome.
+            pass
+
+    def _ha_is_owned_secret_label(self, label) -> bool:
+        """True when label is one of this app's deterministic HA owner labels."""
+        if not isinstance(label, str):
+            return False
+        if label == self._ha_shared_secret_label():
+            return True
+        return label.startswith(f"{self.app.name}{self._HA_JOIN_LABEL_PREFIX}")
+
+    def _ha_remove_join_secret(self, unit_name):
+        """Remove a unit's application-owned join secret, idempotently."""
+        label = self._ha_join_secret_label(unit_name)
+        try:
+            secret = self._ha_owner_secret(label)
+        except SecretNotFoundError:
+            return
+        try:
+            secret.remove_all_revisions()
+        except SecretNotFoundError:
+            return
+        except ModelError:
+            raise HABootstrapInfoException("failed to remove a controller join secret") from None
+
+    def _ha_cleanup_departed_unit(self, relation, unit_name):
+        """Delete a departed unit's join secret, then its join record.
+
+        The secret is removed first; a removal failure leaves the record
+        in place so a successor leader can find and retry the cleanup.
+        """
+        if "PEBBLE_SOCKET" in os.environ or not self.unit.is_leader():
+            return
+        self._ha_remove_join_secret(unit_name)
+        app_data = relation.data[self.app]
+        raw = app_data.get(self.HA_JOIN_RECORDS_KEY)
+        if raw is None:
+            return
+        records = self._ha_parse_join_records(raw)
+        if unit_name not in records:
+            return
+        del records[unit_name]
+        app_data[self.HA_JOIN_RECORDS_KEY] = self._ha_serialise_join_records(records)
+
+    def _ha_clean_stale_join_records(self, relation):
+        """Drop join records whose units are no longer live members.
+
+        A successor leader uses this to clean up after a departed leader
+        that left a persisted record behind: each stale unit's join
+        secret is removed (idempotently) before its record, and a
+        removal failure leaves every record in place for the next
+        retry.
+        """
+        if "PEBBLE_SOCKET" in os.environ or not self.unit.is_leader():
+            return
+        app_data = relation.data[self.app]
+        raw = app_data.get(self.HA_JOIN_RECORDS_KEY)
+        if raw is None:
+            return
+        records = self._ha_parse_join_records(raw)
+        live = {unit.name for unit in relation.units} | {self.unit.name}
+        stale = sorted(unit_name for unit_name in records if unit_name not in live)
+        if not stale:
+            return
+        for unit_name in stale:
+            self._ha_remove_join_secret(unit_name)
+        for unit_name in stale:
+            del records[unit_name]
+        app_data[self.HA_JOIN_RECORDS_KEY] = self._ha_serialise_join_records(records)
 
     def _on_tracing_relation_changed(self, event):
         if not self.charm_tracing_requirer.is_ready(event.relation):

@@ -11,6 +11,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, mock_open, patch
 
+import ops.charm
 import yaml
 from charms.certificate_transfer_interface.v1.certificate_transfer import (
     ProviderApplicationData,
@@ -28,6 +29,7 @@ from ops.model import (
     BlockedStatus,
     MaintenanceStatus,
     Model,
+    ModelError,
     Secret,
     SecretNotFoundError,
 )
@@ -3745,3 +3747,427 @@ class TestLocalRuntimeStaging(unittest.TestCase):
         self.assertEqual(len(self.init_commands), 1)
         ack = json.loads(relation.data[self.charm.unit][self.charm.HA_RUNTIME_INFO_KEY])
         self.assertEqual(ack["phase"], "runtime-staged")
+
+
+EXPORT_SHARED_GENERATION = "sentinel-export-generation"
+
+
+def shared_payload_from_export(generation):
+    """A shared payload whose stable values match the export fixture."""
+    return {
+        "bootstrap-info-generation": generation,
+        "controller-uuid": HA_EXPORT_INFO["controller_uuid"],
+        "controller-model-uuid": HA_EXPORT_INFO["controller_model_uuid"],
+        "ca-cert": HA_EXPORT_INFO["ca_cert"],
+        "ca-private-key": HA_EXPORT_INFO["ca_private_key"],
+        "controller-cert": HA_EXPORT_INFO["controller_cert"],
+        "controller-private-key": HA_EXPORT_INFO["controller_private_key"],
+    }
+
+
+def join_payload_for(unit_number, generation, password="sentinel-node-password"):
+    """A join payload for controller/<unit_number> at the given generation."""
+    return {
+        "join-generation": f"sentinel-join-generation-{unit_number}",
+        "unit-name": f"{APP_NAME}/{unit_number}",
+        "controller-id": str(unit_number),
+        "controller-node-password": password,
+        "bootstrap-info-generation": generation,
+    }
+
+
+def join_record_for(unit_number, join_reference, generation):
+    return {
+        "controller-id": str(unit_number),
+        "join-secret": join_reference,
+        "join-generation": f"sentinel-join-generation-{unit_number}",
+        "bootstrap-info-generation": generation,
+        "phase": "admitted",
+    }
+
+
+class TestRecoveryAndCleanup(unittest.TestCase):
+    """Leader recovery and departure cleanup tests."""
+
+    def setUp(self):
+        for method in (
+            "set_charm_tracing_config",
+            "set_workload_tracing_config",
+            "set_loki_endpoint",
+        ):
+            patcher = patch(f"controlsocket.ControlSocketClient.{method}")
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        export_patcher = patch(
+            "controlsocket.ControlSocketClient.get_controller_bootstrap_info",
+            return_value=HA_EXPORT_INFO,
+        )
+        self.mock_export = export_patcher.start()
+        self.addCleanup(export_patcher.stop)
+        admission_patcher = patch("controlsocket.ControlSocketClient.ensure_controller_node")
+        self.mock_admission = admission_patcher.start()
+        self.addCleanup(admission_patcher.stop)
+        for target in (
+            "configchangesocket.ConfigChangeSocketClient.get_controller_agent_id",
+            "configchangesocket.ConfigChangeSocketClient.reload_config",
+        ):
+            patcher = patch(target, return_value="1")
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        open_patcher = patch("builtins.open", mock_open(read_data=agent_conf))
+        open_patcher.start()
+        self.addCleanup(open_patcher.stop)
+
+        self.harness = Harness(FixedPathControllerCharm, meta=CHARM_META, config=CHARM_CONFIG)
+        self.addCleanup(self.harness.cleanup)
+        self.harness.begin()
+        self.charm = self.harness.charm
+
+    def _relation(self, units=()):
+        relation_id = self.harness.add_relation("dbcluster", APP_NAME)
+        for unit in units:
+            self.harness.add_relation_unit(relation_id, unit)
+        return self.harness.model.get_relation("dbcluster", relation_id)
+
+    def _publish(self, relation, updates):
+        with (
+            patch.object(JujuControllerCharm, "_reconcile_leader_ha_bootstrap_info"),
+            patch.object(JujuControllerCharm, "_reconcile_local_runtime_info"),
+            patch("ops.model.Model.get_binding"),
+        ):
+            self.harness.update_relation_data(relation.id, APP_NAME, updates)
+
+    def _seed_unit(self, unit_number, generation=EXPORT_SHARED_GENERATION):
+        """Create a unit's owner join secret and return (secret, content)."""
+        unit_name = f"{APP_NAME}/{unit_number}"
+        content = join_payload_for(unit_number, generation)
+        secret = self.charm._ha_create_owner_secret(
+            self.charm._ha_join_secret_label(unit_name), content
+        )
+        return secret, content
+
+    def _departed_event(self, relation, unit_number=None):
+        event = Mock()
+        event.relation = relation
+        if unit_number is None:
+            event.departing_unit = self.charm.unit
+        else:
+            departing = Mock()
+            departing.name = f"{APP_NAME}/{unit_number}"
+            event.departing_unit = departing
+        return event
+
+    def test_join_secret_without_record_is_reused_not_replaced(self):
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+        shared = self.charm._ha_create_owner_secret(
+            self.charm._ha_shared_secret_label(),
+            shared_payload_from_export(EXPORT_SHARED_GENERATION),
+        )
+        join, join_content = self._seed_unit(1)
+        self._publish(
+            relation,
+            {
+                self.charm.HA_BOOTSTRAP_INFO_SECRET_KEY: shared.id,
+                self.charm.HA_BOOTSTRAP_INFO_GENERATION_KEY: EXPORT_SHARED_GENERATION,
+                self.charm.HA_RUNTIME_API_PORT_KEY: "17070",
+            },
+        )
+
+        with (
+            patch.object(Application, "add_secret") as mock_add,
+            patch.object(Secret, "set_content", autospec=True) as mock_set_content,
+        ):
+            self.charm._reconcile_leader_ha_bootstrap_info(relation)
+        mock_add.assert_not_called()
+        mock_set_content.assert_not_called()
+
+        self.mock_admission.assert_called_once()
+        self.assertEqual(self.mock_admission.call_args.args[0], "1")
+        self.assertEqual(
+            self.mock_admission.call_args.args[1],
+            join_content["controller-node-password"],
+        )
+        records = self.charm._ha_parse_join_records(
+            relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY]
+        )
+        record = records[f"{APP_NAME}/1"]
+        self.assertEqual(record["phase"], "admitted")
+        self.assertEqual(record["join-generation"], join_content["join-generation"])
+        self.assertEqual(record["join-secret"], join.id)
+
+    def test_completed_unit_is_untouched(self):
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+        shared = self.charm._ha_create_owner_secret(
+            self.charm._ha_shared_secret_label(),
+            shared_payload_from_export(EXPORT_SHARED_GENERATION),
+        )
+        join, _ = self._seed_unit(1)
+        records = self.charm._ha_serialise_join_records({
+            f"{APP_NAME}/1": join_record_for(1, join.id, EXPORT_SHARED_GENERATION)
+        })
+        self._publish(
+            relation,
+            {
+                self.charm.HA_BOOTSTRAP_INFO_SECRET_KEY: shared.id,
+                self.charm.HA_BOOTSTRAP_INFO_GENERATION_KEY: EXPORT_SHARED_GENERATION,
+                self.charm.HA_RUNTIME_API_PORT_KEY: "17070",
+                self.charm.HA_JOIN_RECORDS_KEY: records,
+            },
+        )
+        ack = {
+            "phase": "runtime-staged",
+            "bootstrap-info-generation": EXPORT_SHARED_GENERATION,
+            "join-generation": "sentinel-join-generation-1",
+        }
+        self._publish(relation, {})
+        self.harness.update_relation_data(
+            relation.id, f"{APP_NAME}/1", {"ha-runtime-info": json.dumps(ack)}
+        )
+
+        with patch.object(Secret, "set_content", autospec=True) as mock_set_content:
+            self.charm._reconcile_leader_ha_bootstrap_info(relation)
+        mock_set_content.assert_not_called()
+        self.mock_admission.assert_not_called()
+        self.assertEqual(relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY], records)
+
+    def test_socket_absent_successor_fails_redacted_then_resumes(self):
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+        shared = self.charm._ha_create_owner_secret(
+            self.charm._ha_shared_secret_label(),
+            shared_payload_from_export(EXPORT_SHARED_GENERATION),
+        )
+        join_live, _ = self._seed_unit(1)
+        stale_secret, _ = self._seed_unit(2)
+        records = self.charm._ha_serialise_join_records({
+            f"{APP_NAME}/2": join_record_for(2, stale_secret.id, EXPORT_SHARED_GENERATION),
+        })
+        self._publish(
+            relation,
+            {
+                self.charm.HA_BOOTSTRAP_INFO_SECRET_KEY: shared.id,
+                self.charm.HA_BOOTSTRAP_INFO_GENERATION_KEY: EXPORT_SHARED_GENERATION,
+                self.charm.HA_RUNTIME_API_PORT_KEY: "17070",
+                self.charm.HA_JOIN_RECORDS_KEY: records,
+            },
+        )
+
+        self.mock_export.side_effect = SocketConnectionError("sentinel-socket-error")
+        with self.assertRaises(HABootstrapInfoException) as cm:
+            self.harness.charm.on.leader_elected.emit()
+        self.assertIn("local control socket unavailable", str(cm.exception))
+        self.assertNotIn("sentinel-socket-error", str(cm.exception))
+        self.mock_admission.assert_not_called()
+        self.assertEqual(relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY], records)
+        self.charm._ha_owner_secret(self.charm._ha_join_secret_label(f"{APP_NAME}/2"))
+
+        # Once the socket exists, the same durable records drive recovery.
+        self.mock_export.side_effect = None
+        self.charm._reconcile_leader_ha_bootstrap_info(relation)
+        self.mock_admission.assert_called_once()
+        self.assertEqual(self.mock_admission.call_args.args[0], "1")
+        records = self.charm._ha_parse_join_records(
+            relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY]
+        )
+        self.assertEqual(set(records), {f"{APP_NAME}/1"})
+        with self.assertRaises(SecretNotFoundError):
+            self.charm._ha_owner_secret(self.charm._ha_join_secret_label(f"{APP_NAME}/2"))
+
+    def test_departure_cleans_join_secret_after_topology(self):
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+        shared = self.charm._ha_create_owner_secret(
+            self.charm._ha_shared_secret_label(),
+            shared_payload_from_export(EXPORT_SHARED_GENERATION),
+        )
+        join, _ = self._seed_unit(1)
+        records = self.charm._ha_serialise_join_records({
+            f"{APP_NAME}/1": join_record_for(1, join.id, EXPORT_SHARED_GENERATION)
+        })
+        self._publish(relation, {self.charm.HA_JOIN_RECORDS_KEY: records})
+
+        calls = []
+        original_remove = Secret.remove_all_revisions
+
+        def remove_spy(secret_self):
+            calls.append("remove-secret")
+            return original_remove(secret_self)
+
+        with (
+            patch.object(
+                JujuControllerCharm,
+                "_update_bind_addresses",
+                lambda charm_self, rel: calls.append("topology"),
+            ),
+            patch.object(Secret, "remove_all_revisions", remove_spy),
+        ):
+            self.charm._on_dbcluster_relation_departed(self._departed_event(relation, 1))
+
+        self.assertEqual(calls, ["topology", "remove-secret"])
+        with self.assertRaises(SecretNotFoundError):
+            self.charm._ha_owner_secret(self.charm._ha_join_secret_label(f"{APP_NAME}/1"))
+        # The shared secret is retained and no socket call was made.
+        self.assertEqual(
+            self.charm._ha_owner_secret(self.charm._ha_shared_secret_label()).get_content(),
+            shared.get_content(),
+        )
+        self.mock_export.assert_not_called()
+        self.mock_admission.assert_not_called()
+        records_after = self.charm._ha_parse_join_records(
+            relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY]
+        )
+        self.assertNotIn(f"{APP_NAME}/1", records_after)
+
+    def test_second_departure_is_idempotent_noop(self):
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+        join, _ = self._seed_unit(1)
+        records = self.charm._ha_serialise_join_records({
+            f"{APP_NAME}/1": join_record_for(1, join.id, EXPORT_SHARED_GENERATION)
+        })
+        self._publish(relation, {self.charm.HA_JOIN_RECORDS_KEY: records})
+
+        self.charm._on_dbcluster_relation_departed(self._departed_event(relation, 1))
+        after_first = relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY]
+
+        with patch.object(Secret, "remove_all_revisions", autospec=True) as mock_remove:
+            self.charm._on_dbcluster_relation_departed(self._departed_event(relation, 1))
+        mock_remove.assert_not_called()
+        self.assertEqual(
+            relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY], after_first
+        )
+
+    def test_departing_unit_performs_no_secret_management(self):
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+        join, _ = self._seed_unit(1)
+        records = self.charm._ha_serialise_join_records({
+            f"{APP_NAME}/1": join_record_for(1, join.id, EXPORT_SHARED_GENERATION)
+        })
+        self._publish(relation, {self.charm.HA_JOIN_RECORDS_KEY: records})
+
+        with (
+            patch.object(JujuControllerCharm, "_ha_owner_secret") as mock_owner,
+            patch.object(JujuControllerCharm, "_update_bind_addresses") as mock_topology,
+        ):
+            self.charm._on_dbcluster_relation_departed(self._departed_event(relation))
+        # The pre-existing early return keeps the departing unit inert:
+        # no topology aggregate and no application-secret management.
+        mock_owner.assert_not_called()
+        mock_topology.assert_not_called()
+        self.assertEqual(relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY], records)
+
+    def test_removal_failure_keeps_record_for_successor(self):
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+        join, _ = self._seed_unit(1)
+        records = self.charm._ha_serialise_join_records({
+            f"{APP_NAME}/1": join_record_for(1, join.id, EXPORT_SHARED_GENERATION)
+        })
+        self._publish(relation, {self.charm.HA_JOIN_RECORDS_KEY: records})
+
+        with patch.object(
+            Secret, "remove_all_revisions", side_effect=ModelError("sentinel-model-error")
+        ):
+            with self.assertRaises(HABootstrapInfoException) as cm:
+                self.charm._on_dbcluster_relation_departed(self._departed_event(relation, 1))
+        self.assertEqual(str(cm.exception), "failed to remove a controller join secret")
+        self.assertNotIn("sentinel-model-error", str(cm.exception))
+        self.assertEqual(relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY], records)
+        self.charm._ha_owner_secret(self.charm._ha_join_secret_label(f"{APP_NAME}/1"))
+
+    def test_successor_cleans_stale_record_of_departed_leader(self):
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+        shared = self.charm._ha_create_owner_secret(
+            self.charm._ha_shared_secret_label(),
+            shared_payload_from_export(EXPORT_SHARED_GENERATION),
+        )
+        join_live, _ = self._seed_unit(1)
+        stale_secret, _ = self._seed_unit(2)
+        records = self.charm._ha_serialise_join_records({
+            f"{APP_NAME}/1": join_record_for(1, join_live.id, EXPORT_SHARED_GENERATION),
+            f"{APP_NAME}/2": join_record_for(2, stale_secret.id, EXPORT_SHARED_GENERATION),
+        })
+        self._publish(
+            relation,
+            {
+                self.charm.HA_BOOTSTRAP_INFO_SECRET_KEY: shared.id,
+                self.charm.HA_BOOTSTRAP_INFO_GENERATION_KEY: EXPORT_SHARED_GENERATION,
+                self.charm.HA_RUNTIME_API_PORT_KEY: "17070",
+                self.charm.HA_JOIN_RECORDS_KEY: records,
+            },
+        )
+
+        self.charm._reconcile_leader_ha_bootstrap_info(relation)
+
+        self.assertEqual(self.mock_admission.call_count, 1)
+        self.assertEqual(self.mock_admission.call_args.args[0], "1")
+        records_after = self.charm._ha_parse_join_records(
+            relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY]
+        )
+        self.assertEqual(set(records_after), {f"{APP_NAME}/1"})
+        self.assertEqual(
+            records_after[f"{APP_NAME}/1"]["join-generation"],
+            "sentinel-join-generation-1",
+        )
+        with self.assertRaises(SecretNotFoundError):
+            self.charm._ha_owner_secret(self.charm._ha_join_secret_label(f"{APP_NAME}/2"))
+        self.charm._ha_owner_secret(self.charm._ha_join_secret_label(f"{APP_NAME}/1"))
+
+    def test_kubernetes_departure_cleanup_is_noop(self):
+        self.harness.set_leader(True)
+        relation = self._relation([f"{APP_NAME}/1"])
+        join, _ = self._seed_unit(1)
+        records = self.charm._ha_serialise_join_records({
+            f"{APP_NAME}/1": join_record_for(1, join.id, EXPORT_SHARED_GENERATION)
+        })
+        self._publish(relation, {self.charm.HA_JOIN_RECORDS_KEY: records})
+
+        with (
+            patch.dict(os.environ, {"PEBBLE_SOCKET": "/tmp/pebble.sock"}),
+            patch.object(Secret, "remove_all_revisions", autospec=True) as mock_remove,
+            patch.object(JujuControllerCharm, "_update_bind_addresses") as mock_topology,
+        ):
+            self.charm._on_dbcluster_relation_departed(self._departed_event(relation, 1))
+        mock_remove.assert_not_called()
+        mock_topology.assert_called_once()
+        self.assertEqual(relation.data[self.charm.app][self.charm.HA_JOIN_RECORDS_KEY], records)
+
+    def test_secret_remove_retires_only_notified_revision(self):
+        self.harness.set_leader(True)
+        shared = self.charm._ha_create_owner_secret(
+            self.charm._ha_shared_secret_label(),
+            shared_payload_from_export(EXPORT_SHARED_GENERATION),
+        )
+        # A second revision exists so removing one leaves the other.
+        shared.set_content(dict(SHARED_PAYLOAD))
+        self.assertEqual(self.harness.get_secret_revisions(shared.id), [1, 2])
+
+        self.harness.trigger_secret_removal(
+            shared.id, revision=1, label=self.charm._ha_shared_secret_label()
+        )
+        self.assertEqual(self.harness.get_secret_revisions(shared.id), [2])
+
+        # An already-removed revision is an idempotent no-op.
+        self.harness.trigger_secret_removal(
+            shared.id, revision=1, label=self.charm._ha_shared_secret_label()
+        )
+        self.assertEqual(self.harness.get_secret_revisions(shared.id), [2])
+
+        # Unrelated labels are ignored entirely.
+        unrelated = self.charm.app.add_secret({"key": "value"}, label="unrelated-secret")
+        self.harness.trigger_secret_removal(unrelated.id, revision=1, label="unrelated-secret")
+        self.assertEqual(self.harness.get_secret_revisions(unrelated.id), [1])
+
+        # Kubernetes never touches secret revisions.
+        with (
+            patch.dict(os.environ, {"PEBBLE_SOCKET": "/tmp/pebble.sock"}),
+            patch.object(
+                ops.charm.SecretRemoveEvent, "remove_revision", autospec=True
+            ) as mock_remove_revision,
+        ):
+            self.harness.trigger_secret_removal(unrelated.id, revision=1, label="unrelated-secret")
+        mock_remove_revision.assert_not_called()
